@@ -1,7 +1,7 @@
 ---
 id: 02-william-random-thoughts
 created: 2026-10-20
-status: active
+status: done
 ---
 
 # Lewd-but-PG William persona tweak and random-thoughts scheduler
