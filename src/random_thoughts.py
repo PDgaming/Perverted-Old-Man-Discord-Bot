@@ -49,7 +49,20 @@ def _call_groq(cfg: dict, messages: list[dict]) -> str:
         max_tokens=cfg["MAX_TOKENS"],
         temperature=cfg["TEMPERATURE"],
     )
-    return (resp.choices[0].message.content or "").strip()
+    choice = resp.choices[0]
+    text = (choice.message.content or "").strip()
+    if not text:
+        # gpt-oss can answer with only its reasoning channel (often a
+        # silent refusal). Log enough to diagnose exactly that.
+        reasoning = getattr(choice.message, "reasoning", None) or ""
+        logger.warning(
+            "Random thought: empty content (finish_reason=%s, "
+            "reasoning_len=%d, reasoning head: %r)",
+            getattr(choice, "finish_reason", None),
+            len(reasoning),
+            reasoning[:200],
+        )
+    return text
 
 
 def generate_thought_text(previous: str | None) -> str | None:
