@@ -15,7 +15,7 @@ Like plan 01 in this repo, the bot needs a Discord token, a Groq key, and networ
 
 ## Practical harness for the live run
 
-- Temporarily set `random_thoughts.min_minutes` and `max_minutes` low (for example 1 and 2 minutes) in a local-only copy of the config so several cycles pass within minutes; keep the committed config at 180/360.
+- Temporarily set `random_thoughts.min_seconds` and `random_thoughts.max_seconds` in a local-only copy of the config (for example 30 and 120 seconds) so several cycles pass within minutes and the test run stays observable; second-based keys override the minute-based ones when either is present. Keep the committed config at 180/360 minutes with no seconds keys.
 - Use a single cheap test channel in `RANDOM_THOUGHT_CHANNEL_IDS` during the run so channel-pick behavior is deterministic to observe.
 - Force a reconnect during the soak (watch log for a second `on_ready`) and confirm no second scheduler task spawns.
 - After the soak, reply to the most recent thought from a user account and watch the conversation carry on.

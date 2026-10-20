@@ -17,3 +17,4 @@ invite.txt
 src/__pycache__/
 .venv/
 uv.lock
+config/config.json.bak

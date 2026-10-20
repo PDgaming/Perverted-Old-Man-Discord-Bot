@@ -147,7 +147,10 @@ async def run_forever(
     logger.info(f"Random thoughts loop started (channels: {sorted(ids)})")
     while True:
         delay_min = random.uniform(min_minutes, max_minutes)
-        logger.info(f"Next random thought in {delay_min:.1f} minutes")
+        if delay_min >= 1.0:
+            logger.info(f"Next random thought in {delay_min:.1f} minutes")
+        else:
+            logger.info(f"Next random thought in {delay_min * 60:.1f} seconds")
         await asyncio.sleep(delay_min * 60)
         try:
             await post_random_thought(client, ids)

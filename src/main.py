@@ -146,6 +146,20 @@ def _load_random_thoughts_config() -> dict:
         return json.load(f).get("random_thoughts", {})
 
 
+def _load_random_thoughts_intervals(rt: dict) -> tuple[float, float]:
+    """Interval bounds in minutes.
+
+    Second-based keys win when either is present (handy for test runs);
+    otherwise the minute-based keys apply.
+    """
+    if "min_seconds" in rt or "max_seconds" in rt:
+        return (
+            float(rt.get("min_seconds", 0)) / 60.0,
+            float(rt.get("max_seconds", 0)) / 60.0,
+        )
+    return float(rt.get("min_minutes", 180)), float(rt.get("max_minutes", 360))
+
+
 def _load_startup() -> dict:
     """Acquire the singleton lock and read env + file config.
 
@@ -159,6 +173,7 @@ def _load_startup() -> dict:
         sys.exit(1)
     mc = _load_minecraft_config()
     rt = _load_random_thoughts_config()
+    rt_min, rt_max = _load_random_thoughts_intervals(rt)
     return {
         "TOKEN": token,
         "PervertedOldMan_Channels": _get_channel_ids(
@@ -170,8 +185,8 @@ def _load_startup() -> dict:
             "PERVERTED_OLD_MAN_CHANNEL_ID",
         ),
         "RandomThoughts_Enabled": bool(rt.get("enabled", True)),
-        "RandomThoughts_Min_Minutes": float(rt.get("min_minutes", 180)),
-        "RandomThoughts_Max_Minutes": float(rt.get("max_minutes", 360)),
+        "RandomThoughts_Min_Minutes": rt_min,
+        "RandomThoughts_Max_Minutes": rt_max,
         "MinecraftServer_Channel": _get_channel_id("MINECRAFT_SERVER_CHANNEL_ID"),
         "MC_SCRIPT_PATH": mc["script_path"],
         "MC_WORKING_DIR": mc["working_dir"],
