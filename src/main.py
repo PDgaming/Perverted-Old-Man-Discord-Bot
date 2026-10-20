@@ -1,4 +1,3 @@
-from typing import Final, Optional
 import os
 import logging
 from dotenv import load_dotenv
@@ -15,9 +14,12 @@ from paths import (
 )
 from responses import get_response
 import responses
+import db
 import sys
 import argparse
-import re
+import message_filters
+import discord_helpers
+import random_thoughts
 import json
 import subprocess
 import asyncio
@@ -61,10 +63,8 @@ logging.basicConfig(
 )
 logger = logging.getLogger(__name__)
 
-_acquire_singleton_lock()
 load_dotenv(os.path.join(CONFIG_DIR, ".env"))
 load_dotenv(os.path.join(PROJECT_ROOT, ".env"))
-TOKEN: Final[str] = os.getenv("DISCORD_TOKEN")
 
 
 def _get_channel_id(name: str) -> int:
@@ -79,8 +79,61 @@ def _get_channel_id(name: str) -> int:
         sys.exit(1)
 
 
-PervertedOldMan_Channel: Final[int] = _get_channel_id("PERVERTED_OLD_MAN_CHANNEL_ID")
-MinecraftServer_Channel: Final[int] = _get_channel_id("MINECRAFT_SERVER_CHANNEL_ID")
+def _get_channel_ids(*names: str) -> frozenset[int]:
+    """One or more channel IDs from comma/space-separated env vars.
+
+    Accepts multiple var names so a plural list var falls back to a legacy
+    singular var. Exits if nothing usable is configured.
+    """
+    ids: set[int] = set()
+    for name in names:
+        value = os.getenv(name)
+        if not value:
+            continue
+        # Strip inline comments so `ID # label` entries work.
+        value = value.split("#", 1)[0]
+        for part in value.replace(",", " ").split():
+            part = part.strip().strip("\"'")
+            if not part:
+                continue
+            try:
+                ids.add(int(part))
+            except ValueError:
+                logger.error(
+                    f"{name} must hold Discord channel IDs (integers), got {part!r}"
+                )
+                sys.exit(1)
+    if not ids:
+        logger.error(f"None of {names} found in environment variables")
+        sys.exit(1)
+    return frozenset(ids)
+
+
+# Lazily loaded startup settings. Importing this module must not take the
+# singleton lock, read config files, or exit; the first access to any key
+# below performs the load instead.
+_STARTUP = None
+
+_STARTUP_KEYS = frozenset(
+    {
+        "TOKEN",
+        "PervertedOldMan_Channels",
+        "RandomThoughts_Channels",
+        "RandomThoughts_Enabled",
+        "RandomThoughts_Min_Minutes",
+        "RandomThoughts_Max_Minutes",
+        "MinecraftServer_Channel",
+        "MC_SCRIPT_PATH",
+        "MC_WORKING_DIR",
+        "MC_SCRIPT_NAME",
+        "MC_TMUX_SESSION",
+        "MC_PROCESS_MATCH",
+        "MC_TUNNEL_COMMAND",
+        "MC_TERMINAL_EMULATOR",
+        "MC_TERMINAL_ARGS",
+        "MC_TERMINAL_WORKSPACE",
+    }
+)
 
 
 def _load_minecraft_config() -> dict:
@@ -88,16 +141,82 @@ def _load_minecraft_config() -> dict:
         return json.load(f)["minecraft"]
 
 
-_MINECRAFT_CONFIG = _load_minecraft_config()
+def _load_random_thoughts_config() -> dict:
+    with open(CONFIG_FILE_PATH, "r") as f:
+        return json.load(f).get("random_thoughts", {})
 
-MC_SCRIPT_PATH: Final[str] = _MINECRAFT_CONFIG["script_path"]
-MC_WORKING_DIR: Final[str] = _MINECRAFT_CONFIG["working_dir"]
-MC_SCRIPT_NAME: Final[str] = _MINECRAFT_CONFIG["script_name"]
-MC_TMUX_SESSION: Final[str] = _MINECRAFT_CONFIG["tmux_session"]
-MC_PROCESS_MATCH: Final[str] = _MINECRAFT_CONFIG["process_match"].lower()
-MC_TUNNEL_COMMAND: Final[str] = _MINECRAFT_CONFIG["tunnel_command"]
-MC_TERMINAL_EMULATOR: Final[str] = _MINECRAFT_CONFIG["terminal_emulator"]
-MC_TERMINAL_ARGS: Final[list] = _MINECRAFT_CONFIG["terminal_args"]
+
+def _load_startup() -> dict:
+    """Acquire the singleton lock and read env + file config.
+
+    Exits exactly like the old import-time code did when configuration
+    is missing, but only when a setting is actually needed.
+    """
+    _acquire_singleton_lock()
+    token = os.getenv("DISCORD_TOKEN")
+    if not token:
+        logger.error("Discord token not found in environment variables")
+        sys.exit(1)
+    mc = _load_minecraft_config()
+    rt = _load_random_thoughts_config()
+    return {
+        "TOKEN": token,
+        "PervertedOldMan_Channels": _get_channel_ids(
+            "PERVERTED_OLD_MAN_CHANNEL_IDS", "PERVERTED_OLD_MAN_CHANNEL_ID"
+        ),
+        "RandomThoughts_Channels": _get_channel_ids(
+            "RANDOM_THOUGHT_CHANNEL_IDS",
+            "PERVERTED_OLD_MAN_CHANNEL_IDS",
+            "PERVERTED_OLD_MAN_CHANNEL_ID",
+        ),
+        "RandomThoughts_Enabled": bool(rt.get("enabled", True)),
+        "RandomThoughts_Min_Minutes": float(rt.get("min_minutes", 180)),
+        "RandomThoughts_Max_Minutes": float(rt.get("max_minutes", 360)),
+        "MinecraftServer_Channel": _get_channel_id("MINECRAFT_SERVER_CHANNEL_ID"),
+        "MC_SCRIPT_PATH": mc["script_path"],
+        "MC_WORKING_DIR": mc["working_dir"],
+        "MC_SCRIPT_NAME": mc["script_name"],
+        "MC_TMUX_SESSION": mc["tmux_session"],
+        "MC_PROCESS_MATCH": mc["process_match"].lower(),
+        "MC_TUNNEL_COMMAND": mc["tunnel_command"],
+        "MC_TERMINAL_EMULATOR": mc["terminal_emulator"],
+        "MC_TERMINAL_ARGS": mc["terminal_args"],
+        "MC_TERMINAL_WORKSPACE": str(mc.get("terminal_workspace", "9")),
+    }
+
+
+def get_startup() -> dict:
+    """Return cached startup settings, loading them on first access."""
+    global _STARTUP
+    if _STARTUP is None:
+        _STARTUP = _load_startup()
+    return _STARTUP
+
+
+def __getattr__(name: str):
+    if name in _STARTUP_KEYS:
+        return get_startup()[name]
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+# Bare declarations for the lazily loaded names above: they document types
+# for checkers without binding values, so first access still loads.
+TOKEN: str
+PervertedOldMan_Channels: frozenset[int]
+RandomThoughts_Channels: frozenset[int]
+RandomThoughts_Enabled: bool
+RandomThoughts_Min_Minutes: float
+RandomThoughts_Max_Minutes: float
+MinecraftServer_Channel: int
+MC_SCRIPT_PATH: str
+MC_WORKING_DIR: str
+MC_SCRIPT_NAME: str
+MC_TMUX_SESSION: str
+MC_PROCESS_MATCH: str
+MC_TUNNEL_COMMAND: str
+MC_TERMINAL_EMULATOR: str
+MC_TERMINAL_ARGS: list
+MC_TERMINAL_WORKSPACE: str
 
 intents: Intents = Intents.default()
 intents.message_content = True
@@ -105,38 +224,6 @@ intents.members = (
     True  # Required so message.author / interaction.member carry role data
 )
 client: commands.Bot = commands.Bot(command_prefix="/", intents=intents)
-
-
-def _extract_role_names(source) -> list[str] | None:
-    """Return role names excluding @everyone, or None if roles are unavailable.
-
-    Returns None (unknown) when the object has no usable ``roles`` attribute
-    so callers can preserve previously stored roles instead of wiping them
-    with ``[]``. An empty list means the member genuinely has no extra roles.
-    """
-    roles = getattr(source, "roles", None)
-    if roles is None:
-        return None
-    try:
-        names: list[str] = []
-        for r in roles:
-            is_default = getattr(r, "is_default", False)
-            try:
-                default = is_default() if callable(is_default) else bool(is_default)
-            except Exception:
-                default = False
-            name = getattr(r, "name", None) or str(r)
-            if default or name == "@everyone":
-                continue
-            names.append(name)
-        return names
-    except TypeError:
-        return None
-
-
-if not TOKEN:
-    logger.error("Discord token not found in environment variables")
-    sys.exit(1)
 
 
 async def send_chunked_message(channel, response: str) -> None:
@@ -147,33 +234,9 @@ async def send_chunked_message(channel, response: str) -> None:
         channel: The Discord channel to send the message to.
         response: The full response string from the AI.
     """
-    import re
+    import text_utils
 
-    # Normalize em/en dashes to plain ASCII so replies don't contain them.
-    # Em dash (U+2014) acts as a clause break -> comma; en dash (U+2013)
-    # acts as a join/range -> hyphen; non-breaking hyphen (U+2011) -> hyphen.
-    response = re.sub(r"\s*—\s*", ", ", response)
-    response = re.sub(r"\s*–\s*", "-", response)
-    response = response.replace("‑", "-")
-
-    # Split on '.' '?' '\n' as sentence boundaries, keeping the delimiter
-    # This will split on either '.' or '?' followed by optional whitespace
-    parts = re.split(r"([.?\n])", response)
-    sentences = []
-    current = ""
-    for part in parts:
-        if part in [".", "?", "\n"]:
-            current += part
-            if current.strip():
-                sentences.append(current.strip())
-            current = ""
-        else:
-            current += part
-    if current.strip():
-        sentences.append(current.strip())
-
-    # Remove any empty strings
-    sentences = [s for s in sentences if s]
+    sentences = text_utils.split_sentences(text_utils.normalize_dashes(response))
 
     if not sentences:
         await channel.send("I'm sorry, I don't have a response for that.")
@@ -193,6 +256,8 @@ async def send_message(
     user_id: int | None = None,
     roles: list[str] | None = None,
     display_name: str | None = None,
+    guild_id: str = "dm",
+    channel_id: str = "",
 ) -> None:
     if not user_message:
         logger.warning(f"Empty message received from {username}")
@@ -212,6 +277,8 @@ async def send_message(
                 user_id=user_id,
                 roles=roles,
                 display_name=display_name,
+                guild_id=guild_id,
+                channel_id=channel_id,
             )
 
         # The answer itself is always normal text, chunked into bursts.
@@ -237,7 +304,7 @@ async def start_minecraft_server():
     Returns:
         dict: Status information including success, method used, and any errors
     """
-    script_path = MC_SCRIPT_PATH
+    script_path = get_startup()["MC_SCRIPT_PATH"]
 
     try:
         if not os.path.exists(script_path):
@@ -282,18 +349,181 @@ async def start_minecraft_server():
         }
 
 
+def _find_sway_socket(env: dict) -> str | None:
+    """Locate the sway IPC socket for swaymsg.
+
+    The systemd user service usually lacks SWAYSOCK, so fall back to
+    globbing /run/user/<uid>/sway-ipc.*.sock (the PID part changes on
+    every sway restart, so it cannot be hardcoded in the unit file).
+    """
+    sock = env.get("SWAYSOCK") or os.environ.get("SWAYSOCK")
+    if sock and os.path.exists(sock):
+        return sock
+    import glob as _glob
+
+    candidates = sorted(
+        _glob.glob(f"/run/user/{os.getuid()}/sway-ipc.*.sock")
+    )
+    return candidates[0] if candidates else None
+
+
+def _ghostty_con_ids(env: dict) -> set[int]:
+    """Best-effort snapshot of existing ghostty container ids via sway."""
+    import shutil as _shutil
+
+    if _shutil.which("swaymsg") is None:
+        return set()
+    sock = _find_sway_socket(env)
+    msg_env = dict(env)
+    if sock:
+        msg_env["SWAYSOCK"] = sock
+    try:
+        out = subprocess.run(
+            ["swaymsg", "-t", "get_tree"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            env=msg_env,
+        )
+        if out.returncode != 0:
+            return set()
+        tree = json.loads(out.stdout)
+    except Exception:
+        return set()
+
+    ids: set[int] = set()
+
+    def walk(node) -> None:
+        if node.get("app_id") == "com.mitchellh.ghostty" and node.get("id") is not None:
+            try:
+                ids.add(int(node["id"]))
+            except (TypeError, ValueError):
+                pass
+        for child in node.get("nodes", []) + node.get("floating_nodes", []):
+            walk(child)
+
+    try:
+        walk(tree)
+    except Exception:
+        pass
+    return ids
+
+
+async def _move_new_ghostty_to_workspace(
+    workspace: str, before_ids: set[int], env: dict
+) -> bool:
+    """Move the freshly opened ghostty window to the given workspace.
+
+    Matches only windows that appeared after the snapshot so the user's
+    other ghostty windows stay put. Returns True on success. Never
+    raises: a failed move must not fail the server start (tmux is
+    already running fine at this point).
+    """
+    import shutil as _shutil
+
+    if not workspace:
+        return True
+    if _shutil.which("swaymsg") is None:
+        logger.warning("swaymsg not found; leaving terminal where it opened.")
+        return False
+    sock = _find_sway_socket(env)
+    msg_env = dict(env)
+    if sock:
+        msg_env["SWAYSOCK"] = sock
+    try:
+        for _ in range(25):  # ~5s for the GTK window to register
+            await asyncio.sleep(0.2)
+            # Run the blocking swaymsg calls in a thread so the bot stays responsive.
+            before = await asyncio.to_thread(_ghostty_con_ids, msg_env)
+            new_ids = before - before_ids
+            if not new_ids:
+                continue
+            target = sorted(new_ids)[0]
+            move = await asyncio.to_thread(
+                subprocess.run,
+                [
+                    "swaymsg",
+                    f'[con_id="{target}"]',
+                    "move",
+                    "container",
+                    "to",
+                    "workspace",
+                    "number",
+                    str(workspace),
+                ],
+                capture_output=True,
+                text=True,
+                timeout=5,
+                env=msg_env,
+            )
+            if move.returncode == 0:
+                logger.info(
+                    "Moved ghostty window %s to workspace %s.", target, workspace
+                )
+                return True
+            logger.warning(
+                "swaymsg move failed for con %s: %s",
+                target,
+                (move.stderr or move.stdout).strip()[-300:],
+            )
+            return False
+        logger.warning(
+            "No new ghostty window appeared; leaving terminal where it opened."
+        )
+        return False
+    except Exception as e:
+        logger.warning("Could not move terminal to workspace %s: %s", workspace, e)
+        return False
+
+
 async def start_with_terminal(script_path):
     """
     Starts the Minecraft server in a new terminal window
     """
+    cfg = get_startup()
+    tmux_session = cfg["MC_TMUX_SESSION"]
+    working_dir = cfg["MC_WORKING_DIR"]
+    script_name = cfg["MC_SCRIPT_NAME"]
+    tunnel_command = cfg["MC_TUNNEL_COMMAND"]
+    terminal_emulator = cfg["MC_TERMINAL_EMULATOR"]
+    terminal_args = cfg["MC_TERMINAL_ARGS"]
+    terminal_workspace = cfg.get("MC_TERMINAL_WORKSPACE", "9")
     try:
+        # Drop a stale session (exists but no server process behind it)
+        # so new-session below starts clean instead of failing on the
+        # duplicate name and sending keys into dead panes.
+        if not is_minecraft_server_running():
+            probe = await asyncio.create_subprocess_exec(
+                "tmux",
+                "has-session",
+                "-t",
+                tmux_session,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+            )
+            await probe.wait()
+            if probe.returncode == 0:
+                logger.warning(
+                    "Removing stale tmux session '%s' before fresh start.",
+                    tmux_session,
+                )
+                kill = await asyncio.create_subprocess_exec(
+                    "tmux",
+                    "kill-session",
+                    "-t",
+                    tmux_session,
+                    stdout=asyncio.subprocess.PIPE,
+                    stderr=asyncio.subprocess.PIPE,
+                )
+                await kill.wait()
+
         # Start tunnel in background, then run start script in foreground
         process = await asyncio.create_subprocess_exec(
             "tmux",
             "new-session",
             "-d",
             "-s",
-            MC_TMUX_SESSION,
+            tmux_session,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
         )
@@ -305,7 +535,7 @@ async def start_with_terminal(script_path):
             "split-window",
             "-h",
             "-t",
-            MC_TMUX_SESSION,
+            tmux_session,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
         )
@@ -316,8 +546,8 @@ async def start_with_terminal(script_path):
             "tmux",
             "send-keys",
             "-t",
-            f"{MC_TMUX_SESSION}:0.0",
-            f"cd {shlex.quote(MC_WORKING_DIR)} && ./{MC_SCRIPT_NAME}",
+            f"{tmux_session}:0.0",
+            f"cd {shlex.quote(working_dir)} && ./{script_name}",
             "C-m",
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
@@ -329,25 +559,93 @@ async def start_with_terminal(script_path):
             "tmux",
             "send-keys",
             "-t",
-            f"{MC_TMUX_SESSION}:0.1",
-            MC_TUNNEL_COMMAND,
+            f"{tmux_session}:0.1",
+            tunnel_command,
             "C-m",
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
         )
         await process.wait()
 
-        # Attach to the tmux session in a new terminal window
-        process = await asyncio.create_subprocess_exec(
-            MC_TERMINAL_EMULATOR,
-            *MC_TERMINAL_ARGS,
-            f"tmux attach-session -t {MC_TMUX_SESSION}",
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-        )
+        # Attach to the tmux session in a new terminal window.
+        # Pass the attach command as separate argv entries: ghostty
+        # `-e` (like konsole `-e`) expects command + args, not one
+        # combined string.
+        #
+        # The bot runs as a systemd user service, which often lacks
+        # WAYLAND_DISPLAY/DISPLAY at startup (PassEnvironment only
+        # forwards what the manager had when the service started).
+        # Without them ghostty fails with "Failed to open display"
+        # while tmux itself works fine, so fill in sane Wayland
+        # defaults before spawning the GUI terminal.
+        import shutil
 
-        # Wait a moment for the terminal to open
-        await asyncio.sleep(1)
+        if shutil.which(terminal_emulator) is None:
+            logger.error("Terminal emulator %r not found in PATH.", terminal_emulator)
+            return {
+                "success": False,
+                "method": "tmux",
+                "error": f"Terminal emulator {terminal_emulator!r} not found.",
+            }
+        term_env = dict(os.environ)
+        term_env.setdefault("WAYLAND_DISPLAY", "wayland-1")
+        term_env.setdefault("DISPLAY", ":0")
+        term_env.setdefault("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}")
+        sway_sock = _find_sway_socket(term_env)
+        if sway_sock:
+            term_env["SWAYSOCK"] = sway_sock
+        # Snapshot existing ghostty windows so only the new one gets moved.
+        before_ids = _ghostty_con_ids(term_env)
+        try:
+            process = await asyncio.create_subprocess_exec(
+                terminal_emulator,
+                *terminal_args,
+                "tmux",
+                "attach-session",
+                "-t",
+                tmux_session,
+                stdout=asyncio.subprocess.DEVNULL,
+                stderr=asyncio.subprocess.PIPE,
+                env=term_env,
+                start_new_session=True,
+            )
+        except FileNotFoundError as e:
+            logger.error("Failed to launch terminal %r: %s", terminal_emulator, e)
+            return {
+                "success": False,
+                "method": "tmux",
+                "error": f"Terminal method failed: {e}",
+            }
+
+        # Give the terminal a moment, then check it did not exit
+        # immediately (e.g. "Failed to open display"). Ghostty
+        # daemonizes on success, so an instant non-zero exit means
+        # the window never opened even though tmux is fine.
+        try:
+            await asyncio.wait_for(process.wait(), timeout=2.0)
+            stderr = (await process.stderr.read()).decode(errors="replace")
+            logger.error(
+                "Terminal %r exited quickly (code %s): %s",
+                terminal_emulator,
+                process.returncode,
+                stderr.strip()[-500:],
+            )
+            return {
+                "success": False,
+                "method": "tmux",
+                "error": (
+                    f"tmux session {tmux_session!r} is running but the "
+                    f"terminal window failed to open (code {process.returncode}). "
+                    "Check WAYLAND_DISPLAY/DISPLAY in the bot's environment."
+                ),
+            }
+        except asyncio.TimeoutError:
+            # Still running after 2s: the window opened (or daemonized).
+            pass
+
+        # Best effort: park the server console on its own workspace.
+        # A failed move only logs; the server is already up in tmux.
+        await _move_new_ghostty_to_workspace(terminal_workspace, before_ids, term_env)
 
         return {
             "success": True,
@@ -371,33 +669,44 @@ def is_minecraft_server_running():
     Returns:
         bool: True if the server is running, False otherwise
     """
+    cfg = get_startup()
+    process_match = cfg["MC_PROCESS_MATCH"]
+    tmux_session = cfg["MC_TMUX_SESSION"]
     try:
-        # Check if the tmux session exists
-        try:
-            tmux_check = subprocess.run(
-                ["tmux", "has-session", "-t", MC_TMUX_SESSION],
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-            )
-            if tmux_check.returncode == 0:
-                logger.info("Minecraft server is running (tmux session found).")
-                return True
-        except (FileNotFoundError, OSError):
-            # tmux is not installed or not available; fall through to process check
-            pass
-
-        # Check process list by name and cmdline (script name appears in
-        # cmdline, not in the process name, e.g. "bash .../<script>.sh")
+        # Authoritative check first: the actual server process. The
+        # process cmdline is `java ... -jar server.jar --nogui`, so
+        # MC_PROCESS_MATCH must appear in it (see config).
         for proc in psutil.process_iter(["name", "cmdline"]):
             try:
                 name = (proc.info.get("name") or "").lower()
                 cmdline_parts = proc.info.get("cmdline") or []
                 cmdline = " ".join(cmdline_parts).lower()
-                if MC_PROCESS_MATCH in name or MC_PROCESS_MATCH in cmdline:
+                if process_match in name or process_match in cmdline:
                     logger.info("Minecraft server is running.")
                     return True
             except (psutil.NoSuchProcess, psutil.AccessDenied):
                 continue
+
+        # No server process. A leftover tmux session without the
+        # process behind it is stale (java crashed or was killed) and
+        # must NOT count as running, otherwise /start refuses to
+        # start a fresh server forever.
+        try:
+            tmux_check = subprocess.run(
+                ["tmux", "has-session", "-t", tmux_session],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            if tmux_check.returncode == 0:
+                logger.warning(
+                    "tmux session '%s' exists but no server process found; "
+                    "treating as not running (stale session).",
+                    tmux_session,
+                )
+        except (FileNotFoundError, OSError):
+            # tmux is not installed or not available
+            pass
+
         return False
     except Exception:
         logger.info("Minecraft server is not running.")
@@ -436,42 +745,34 @@ async def grandpa(interaction: discord.Interaction, message: str):
                 if ref and getattr(ref, "reference", None):
                     ref_msg_id = ref.reference.message_id
                     if ref_msg_id:
-                        original_message = await interaction.channel.fetch_message(
-                            ref_msg_id
+                        original_message = (
+                            await discord_helpers.fetch_message_or_none(
+                                interaction.channel, ref_msg_id
+                            )
                         )
-                        replied_to_message_content = original_message.content
-                        replied_to_message_author = str(original_message.author)
-                        logger.info(
-                            f"[{channel}] {username}: Replied to {replied_to_message_author}: {replied_to_message_content}"
-                        )
+                        if original_message is not None:
+                            replied_to_message_content = original_message.content
+                            replied_to_message_author = str(original_message.author)
+                            logger.info(
+                                f"[{channel}] {username}: Replied to {replied_to_message_author}: {replied_to_message_content}"
+                            )
         except Exception as e:
             logger.error(f"Error fetching replied message for slash command: {e}")
 
-        # If the message starts with "!ignore", do not send it to the LLM
-        if message.strip().startswith("!ignore"):
+        # Shared content gates: ignore prefix, prohibited pair, filler.
+        verdict = message_filters.classify(message)
+        if verdict == "ignore":
             logger.info(
                 f"[{channel}] {username}: Message ignored due to '!ignore' prefix."
             )
             await interaction.followup.send("Message ignored due to '!ignore' prefix.")
             return
-
-        # Check if user_message contains both "gf" or "girlfriend" and "prodeh" (case-insensitive, fuzzy)
-        gf_pattern = r"(g[\W_]*f|g[\W_]*i[\W_]*r[\W_]*l[\W_]*f[\W_]*r[\W_]*i[\W_]*e[\W_]*n[\W_]*d)"
-        prodeh_pattern = r"p[\W_]*r[\W_]*o[\W_]*d[\W_]*e[\W_]*h"
-        if re.search(gf_pattern, message, re.IGNORECASE) and re.search(
-            prodeh_pattern, message, re.IGNORECASE
-        ):
+        if verdict == "prohibited":
             await interaction.followup.send(
                 "Sorry, your message cannot contain prohibited words 'gf'/'girlfriend' and 'prodeh'."
             )
             return
-
-        # Detect "umm" and similar small filler messages and ignore them
-        # Examples: "umm", "uh", "hmm", "hm", "huh", "ok", "okay", "lol", "lmao", "brb", "idk", "?", "..."
-        filler_pattern = (
-            r"^\s*(um{1,}|uh+|hmm+|hm+|huh+|ok(ay)?|lol+|lmao+|brb|idk|\?+|\.{2,})\s*$"
-        )
-        if re.match(filler_pattern, message, re.IGNORECASE):
+        if verdict == "filler":
             logger.info(
                 f"[{channel}] {username}: Message ignored due to filler/short content ('{message.strip()}')."
             )
@@ -485,9 +786,10 @@ async def grandpa(interaction: discord.Interaction, message: str):
         # Get response with reply context (now possibly filled)
         # Prefer interaction.member (guild Member with roles); fall back to user.
         member_or_user = getattr(interaction, "member", None) or interaction.user
-        member_roles = _extract_role_names(member_or_user)
-        if member_roles is None:
-            member_roles = _extract_role_names(interaction.user)
+        member_roles = discord_helpers.resolve_roles(
+            member_or_user, interaction.user
+        )
+        guild = getattr(interaction, "guild", None)
         response: str = get_response(
             message,
             username,
@@ -496,6 +798,8 @@ async def grandpa(interaction: discord.Interaction, message: str):
             user_id=interaction.user.id,
             roles=member_roles,
             display_name=getattr(interaction.user, "display_name", username),
+            guild_id=str(guild.id) if guild is not None else "dm",
+            channel_id=str(interaction.channel_id),
         )
 
         # Send the user's message first
@@ -527,7 +831,7 @@ async def start(interaction: discord.Interaction):
     Args:
         interaction: The interaction object
     """
-    if interaction.channel_id != MinecraftServer_Channel:
+    if interaction.channel_id != get_startup()["MinecraftServer_Channel"]:
         await interaction.response.send_message(
             "This command can only be used in the #game-chat channel.", ephemeral=True
         )
@@ -574,8 +878,14 @@ async def start(interaction: discord.Interaction):
         )
 
 
+# Per-process handle for the random-thoughts background loop so reconnects
+# that re-fire on_ready can never stack a second copy.
+_RANDOM_THOUGHTS_TASK: asyncio.Task | None = None
+
+
 @client.event
 async def on_ready() -> None:
+    global _RANDOM_THOUGHTS_TASK
     logger.info(f"Bot {client.user} is now running!")
 
     # Sync slash commands
@@ -585,10 +895,59 @@ async def on_ready() -> None:
     except Exception as e:
         logger.error(f"Failed to sync commands: {e}")
 
+    # Register every guild in the DB; legacy JSON history imports once
+    # under the first guild (sorted for determinism).
+    try:
+        db.init_db()
+        guilds = sorted(client.guilds, key=lambda g: g.id)
+        for guild in guilds:
+            db.ensure_guild(str(guild.id), name=guild.name)
+        if guilds:
+            result = db.migrate_legacy_json(str(guilds[0].id))
+            if result["messages"] or result["users"]:
+                logger.info(f"Legacy JSON migration result: {result}")
+    except Exception as e:
+        logger.error(f"Guild registration failed: {e}")
+
+    # Random-thoughts scheduler: start exactly once per process (a live task
+    # from a previous on_ready, e.g. after a reconnect, is left running).
+    if _RANDOM_THOUGHTS_TASK is None or _RANDOM_THOUGHTS_TASK.done():
+        cfg = get_startup()
+        if cfg["RandomThoughts_Enabled"] and cfg["RandomThoughts_Channels"]:
+            _RANDOM_THOUGHTS_TASK = asyncio.create_task(
+                random_thoughts.run_forever(
+                    client,
+                    cfg["RandomThoughts_Channels"],
+                    min_minutes=cfg["RandomThoughts_Min_Minutes"],
+                    max_minutes=cfg["RandomThoughts_Max_Minutes"],
+                )
+            )
+            logger.info("Random thoughts scheduler started")
+        else:
+            logger.info("Random thoughts scheduler disabled or has no channels")
+
+
+@client.event
+async def on_guild_join(guild) -> None:
+    logger.info(f"Joined guild {guild.id} ({guild.name})")
+    try:
+        db.ensure_guild(str(guild.id), name=guild.name)
+    except Exception as e:
+        logger.error(f"Guild registration failed for {guild.id}: {e}")
+
+
+@client.event
+async def on_guild_remove(guild) -> None:
+    logger.info(f"Removed from guild {guild.id} ({guild.name}); keeping data.")
+    try:
+        db.set_guild_active(str(guild.id), False)
+    except Exception as e:
+        logger.error(f"Guild deactivation failed for {guild.id}: {e}")
+
 
 @client.event
 async def on_message(message: Message) -> None:
-    if message.channel.id != PervertedOldMan_Channel:
+    if message.channel.id not in get_startup()["PervertedOldMan_Channels"]:
         return
 
     if message.author == client.user:
@@ -603,9 +962,14 @@ async def on_message(message: Message) -> None:
 
     if message.reference:
         try:
-            original_message = await message.channel.fetch_message(
-                message.reference.message_id
+            original_message = await discord_helpers.fetch_message_or_none(
+                message.channel, message.reference.message_id
             )
+            if original_message is None:
+                logger.warning(
+                    f"[{channel}] {username} replied to a message, but the original was not found."
+                )
+                return
             # Skip replies to other users to avoid invoking the model on
             # user-to-user conversations. Only replies to the bot itself
             # fall through to the model.
@@ -622,45 +986,28 @@ async def on_message(message: Message) -> None:
                 f"[{channel}] {username}: Replied to {replied_to_message_author}: {replied_to_message_content}"
             )
 
-        except NotFound:
-            logger.warning(
-                f"[{channel}] {username} replied to a message, but the original was not found."
-            )
-            return
         except Exception as e:
             logger.error(f"Error fetching replied message: {e}")
             return
 
-    # If the message starts with "!ignore", do not send it to the LLM
-    if user_message.strip().startswith("!ignore"):
+    # Shared content gates: ignore prefix, prohibited pair, filler.
+    verdict = message_filters.classify(user_message)
+    if verdict == "ignore":
         logger.info(f"[{channel}] {username}: Message ignored due to '!ignore' prefix.")
         return
-
-    # Check if user_message contains both "gf" or "girlfriend" and "prodeh" (case-insensitive, fuzzy)
-    gf_pattern = (
-        r"(g[\W_]*f|g[\W_]*i[\W_]*r[\W_]*l[\W_]*f[\W_]*r[\W_]*i[\W_]*e[\W_]*n[\W_]*d)"
-    )
-    prodeh_pattern = r"p[\W_]*r[\W_]*o[\W_]*d[\W_]*e[\W_]*h"
-    if re.search(gf_pattern, user_message, re.IGNORECASE) and re.search(
-        prodeh_pattern, user_message, re.IGNORECASE
-    ):
+    if verdict == "prohibited":
         await message.channel.send(
             "Sorry, your message cannot contain prohibited words 'gf'/'girlfriend' and 'prodeh'."
         )
         return
-
-    # Detect "umm" and similar small filler messages and ignore them
-    # Examples: "umm", "uh", "hmm", "hm", "huh", "ok", "okay", "lol", "lmao", "brb", "idk", "?", "..."
-    filler_pattern = (
-        r"^\s*(um{1,}|uh+|hmm+|hm+|huh+|ok(ay)?|lol+|lmao+|brb|idk|\?+|\.{2,})\s*$"
-    )
-    if re.match(filler_pattern, user_message, re.IGNORECASE):
+    if verdict == "filler":
         logger.info(
             f"[{channel}] {username}: Message ignored due to filler/short content ('{user_message.strip()}')."
         )
         return
 
     logger.info(f"[{channel}] {username}: {user_message}")
+    guild = getattr(message, "guild", None)
     await send_message(
         message,
         user_message,
@@ -668,8 +1015,10 @@ async def on_message(message: Message) -> None:
         replied_to_message_author,
         username,
         user_id=message.author.id,
-        roles=_extract_role_names(message.author),
+        roles=discord_helpers.extract_role_names(message.author),
         display_name=getattr(message.author, "display_name", username),
+        guild_id=str(guild.id) if guild is not None else "dm",
+        channel_id=str(message.channel.id),
     )
 
 
@@ -711,7 +1060,7 @@ def main() -> None:
         f"Startup: no_llm={responses.NO_LLM} router_backend={responses.ROUTER_CFG.backend}"
     )
     try:
-        client.run(token=TOKEN)
+        client.run(token=get_startup()["TOKEN"])
     except discord.errors.LoginFailure:
         logger.error("Failed to login. Please check your Discord token.")
         sys.exit(1)

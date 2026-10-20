@@ -7,6 +7,11 @@
   "max_history": 10,
   "system_prompt_file": "prompts/system.md",
   "offline_message": "William's brain is taking a nap (offline mode, no LLM calls). He'll be back shortly, dearie.",
+  "random_thoughts": {
+    "enabled": true,
+    "min_minutes": 180,
+    "max_minutes": 360
+  },
   "router": {
     "enabled": true,
     "backend": "clef",
@@ -29,7 +34,8 @@
       "--separate",
       "--hide-menubar",
       "-e"
-    ]
+    ],
+    "terminal_workspace": "9"
   },
   "allowed_fetch_domains": [
     "wikipedia.org",

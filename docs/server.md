@@ -10,11 +10,11 @@ The command only works in one channel. That ID is `MinecraftServer_Channel` in `
 
 ## How launch works
 
-All server settings live in the `minecraft` section of `config/config.json` (`script_path`, `working_dir`, `script_name`, `tmux_session`, `process_match`, `tunnel_command`, `terminal_emulator`, `terminal_args`). `src/main.py` loads them at startup with no hardcoded fallbacks.
+All server settings live in the `minecraft` section of `config/config.json` (`script_path`, `working_dir`, `script_name`, `tmux_session`, `process_match`, `tunnel_command`, `terminal_emulator`, `terminal_args`, `terminal_workspace`). `src/main.py` loads them at startup with no hardcoded fallbacks.
 
 `start_minecraft_server` checks the script exists at `script_path`, then checks if the server is already running. If not, it calls `start_with_terminal`.
 
-`start_with_terminal` uses tmux. It creates a detached session called `tmux_session`, splits the window horizontally, sends `cd <working_dir> && ./<script_name>` to the left pane and `<tunnel_command>` to the right pane, then opens a `<terminal_emulator>` window attached to that session.
+`start_with_terminal` uses tmux. It creates a detached session called `tmux_session`, splits the window horizontally, sends `cd <working_dir> && ./<script_name>` to the left pane and `<tunnel_command>` to the right pane, then opens a `<terminal_emulator>` window attached to that session. Afterwards it moves only that new window to workspace `terminal_workspace` (default `9`) via swaymsg, leaving your other terminals alone.
 
 This is tied to one Linux box. It assumes tmux, the configured terminal emulator, and tunnel command are installed, and that the server files sit at the configured path. To run elsewhere, edit `config/config.json`.
 

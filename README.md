@@ -23,7 +23,7 @@ There are four parts. Each has its own doc if you want detail.
 - [User memory](docs/user-memory.md). A small JSON store that keeps what William knows about each person.
 - [Game server](docs/server.md). The `/start` command that launches the Minecraft server.
 
-Short term chat lives in `data/chat_history.json`. Long term facts about people live in `data/user_memory.json`. Both are local files, not synced anywhere.
+Short term chat lives in `data/bot.db` (SQLite, per-server history). Long term facts about people live in the same DB. Both are local files, not synced anywhere. Legacy `data/chat_history.json` / `data/user_memory.json` import once automatically on first startup and are then unused.
 
 ## Running the bot
 

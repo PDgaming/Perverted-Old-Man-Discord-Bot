@@ -1,44 +1,16 @@
-from typing import Dict, Optional, List
-import os
-import json
-import logging
+"""User memory backed by SQLite (see db.py).
 
-from paths import USER_MEMORY_PATH, ensure_runtime_dirs
+Public API mirrors the old JSON store so callers barely change, with one
+addition: every function that touches roles takes an optional ``guild_id``
+because Discord roles are per-server.
+"""
 
-logger = logging.getLogger(__name__)
+from typing import Dict, List, Optional
 
-ensure_runtime_dirs()
+import db
 
-USER_MEMORY_FILE: str = USER_MEMORY_PATH
 MAX_NOTES_IN_CONTEXT: int = 3
 MAX_NOTES_CHARS: int = 400
-
-
-def load_user_memory() -> Dict[str, Dict]:
-    """Loads the user memory store from a JSON file, or returns an empty store."""
-    if os.path.exists(USER_MEMORY_FILE):
-        try:
-            with open(USER_MEMORY_FILE, "r") as f:
-                data = json.load(f)
-            logger.info("User memory loaded successfully.")
-            return data if isinstance(data, dict) else {}
-        except (IOError, json.JSONDecodeError) as e:
-            logger.error(
-                f"Failed to load user memory: {e}. Starting with an empty store."
-            )
-    return {}
-
-
-user_memory: Dict[str, Dict] = load_user_memory()
-
-
-def save_user_memory() -> None:
-    """Saves the user memory store to a JSON file."""
-    try:
-        with open(USER_MEMORY_FILE, "w") as f:
-            json.dump(user_memory, f, indent=4)
-    except IOError as e:
-        logger.error(f"Failed to save user memory: {e}")
 
 
 def upsert_user_profile(
@@ -46,93 +18,58 @@ def upsert_user_profile(
     username: str,
     roles: Optional[List[str]] = None,
     display_name: Optional[str] = None,
+    guild_id: Optional[str] = None,
 ) -> str:
-    """Creates or refreshes a user's profile from Discord data. Existing notes are kept."""
+    """Create/refresh identity globally + per-guild membership. Keeps notes."""
     key = str(user_id)
-    profile = user_memory.get(key)
-    if profile is None:
-        profile = {
-            "username": username,
-            "display_name": display_name or username,
-            "roles": list(roles or []),
-            "notes": [],
-        }
-        user_memory[key] = profile
-    else:
-        profile["username"] = username
-        if display_name:
-            profile["display_name"] = display_name
-        if roles is not None:
-            if roles:
-                profile["roles"] = list(roles)
-            else:
-                # Empty role list usually means the member cache wasn't
-                # populated (e.g. missing members intent), not that the user
-                # lost all roles. Preserve existing roles instead of wiping.
-                profile.setdefault("roles", [])
-                if profile.get("roles"):
-                    logger.info(
-                        f"Ignoring empty roles update for user {key}; "
-                        f"keeping existing roles={profile['roles']}"
-                    )
-    save_user_memory()
+    db.upsert_user(key, username=username, display_name=display_name)
+    if guild_id is not None:
+        db.upsert_member(guild_id, key, roles=roles)
     return key
 
 
 def find_user(
     user_id: Optional[int] = None, username: Optional[str] = None
 ) -> Optional[str]:
-    """Returns the store key for a user matched by ID or case-insensitive username, or None."""
-    if user_id is not None:
-        key = str(user_id)
-        if key in user_memory:
-            return key
-    if username:
-        needle = username.lower()
-        for key, profile in user_memory.items():
-            if (
-                profile.get("username", "").lower() == needle
-                or profile.get("display_name", "").lower() == needle
-            ):
-                return key
-    return None
+    return db.find_user(
+        str(user_id) if user_id is not None else None, username=username
+    )
 
 
 def suggest_user(username: Optional[str]) -> Optional[str]:
-    """Closest known username/display name to a miss, or None."""
-    if not username:
-        return None
-    import difflib
+    return db.suggest_user(username)
 
-    candidates: Dict[str, str] = {}
-    for profile in user_memory.values():
-        for name in (profile.get("username"), profile.get("display_name")):
-            if name:
-                candidates[name.lower()] = name
-    if not candidates:
-        return None
-    match = difflib.get_close_matches(
-        username.lower(), candidates.keys(), n=1, cutoff=0.6
+
+def resolve_user(
+    user_id: Optional[int] = None, username: Optional[str] = None
+) -> Dict:
+    return db.resolve_user(
+        str(user_id) if user_id is not None else None, username=username
     )
-    return candidates[match[0]] if match else None
 
 
-def add_note(key: str, note: str) -> None:
-    """Appends a note to a user's profile."""
-    profile = user_memory.get(key)
-    if profile is None:
-        return
-    notes = profile.setdefault("notes", [])
-    if note in notes:
-        return
-    notes.append(note)
-    save_user_memory()
+def add_note(key: str, note: str, source_guild_id: Optional[str] = None) -> None:
+    db.add_note(key, note, source_guild_id=source_guild_id)
 
 
-def profile_to_context(key: str) -> str:
-    """Renders a user's stored profile as a compact string for model injection."""
-    profile = user_memory.get(key)
-    if profile is None:
+def get_stored_profile(key: str, guild_id: Optional[str] = None) -> Dict:
+    """Full stored profile dict (for the memory.lookup tool output)."""
+    profile = db.get_profile(key)
+    if not profile:
+        return {}
+    roles = db.get_member_roles(guild_id, key) if guild_id is not None else []
+    return {
+        "username": profile.get("username"),
+        "display_name": profile.get("display_name"),
+        "roles": roles,
+        "notes": profile.get("notes", []),
+    }
+
+
+def profile_to_context(key: str, guild_id: Optional[str] = None) -> str:
+    """Render a user's stored profile as a compact string for injection."""
+    profile = db.get_profile(key)
+    if not profile:
         return ""
     lines = [f"User ID: {key}"]
     if profile.get("username"):
@@ -140,7 +77,7 @@ def profile_to_context(key: str) -> str:
     display_name = profile.get("display_name")
     if display_name and display_name != profile.get("username"):
         lines.append(f"Display name: {display_name}")
-    roles = profile.get("roles") or []
+    roles = db.get_member_roles(guild_id, key) if guild_id is not None else []
     if roles:
         lines.append(f"Roles: {', '.join(roles)}")
     notes = profile.get("notes") or []

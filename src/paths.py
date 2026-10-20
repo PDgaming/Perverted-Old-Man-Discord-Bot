@@ -16,6 +16,7 @@ CONFIG_FILE_PATH: str = os.path.join(CONFIG_DIR, "config.json")
 DATA_DIR: str = os.path.join(PROJECT_ROOT, "data")
 CHAT_HISTORY_PATH: str = os.path.join(DATA_DIR, "chat_history.json")
 USER_MEMORY_PATH: str = os.path.join(DATA_DIR, "user_memory.json")
+DB_PATH: str = os.path.join(DATA_DIR, "bot.db")
 
 LOG_DIR: str = os.path.join(PROJECT_ROOT, "logs")
 BOT_LOG_PATH: str = os.path.join(LOG_DIR, "bot.log")

@@ -12,4 +12,13 @@ dependencies = [
   "psutil>=7.2.2",
   "ollama>=0.6.3",
   "python-prctl>=1.8.1; sys_platform=='linux'",
+  "sqlalchemy>=2.1.4",
 ]
+
+# main.py and responses.py load startup settings lazily through a module
+# level __getattr__ (PEP 562) so importing them never needs credentials.
+# The names only exist after first access, which static checkers cannot see.
+[tool.ruff.lint.per-file-ignores]
+"src/main.py" = ["F821"]
+"src/responses.py" = ["F821"]
+

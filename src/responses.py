@@ -10,8 +10,9 @@ from tavily import TavilyClient
 import json
 import user_memory as um
 import router
+import db as store
+import text_utils
 from paths import (
-    CHAT_HISTORY_PATH,
     CONFIG_DIR,
     CONFIG_FILE_PATH,
     PROJECT_ROOT,
@@ -22,34 +23,100 @@ from paths import (
 # Configure logging
 logger = logging.getLogger(__name__)
 
-# Load environment variables
+# Load environment variables (never raises; missing keys fail at first use).
 ensure_runtime_dirs()
 load_dotenv(os.path.join(CONFIG_DIR, ".env"))
 load_dotenv(os.path.join(PROJECT_ROOT, ".env"))
 
-# Initialize Groq client
-TOKEN: Final[str] = os.getenv("GROQ_API_KEY")
-if not TOKEN:
-    logger.error("Groq API key not found in environment variables")
-    raise ValueError("GROQ_API_KEY environment variable is required")
+# Lazily loaded runtime settings. Importing this module must never touch
+# the network, read config files, or raise for missing credentials; the
+# first access to any key below performs the load instead.
+_SETTINGS = None
 
-try:
-    groq_client = Groq(api_key=TOKEN)
-except Exception as e:
-    logger.error(f"Failed to initialize Groq client: {e}")
-    raise
+_SETTINGS_KEYS = frozenset(
+    {
+        "CHAT_MODEL",
+        "MAX_TOOL_TURNS",
+        "MAX_TOKENS",
+        "TEMPERATURE",
+        "MAX_HISTORY",
+        "ALLOWED_FETCH_DOMAINS",
+        "FETCH_BLOCKED_MESSAGE",
+        "MAX_FETCH_CHARS",
+        "ROUTER_CFG",
+        "OFFLINE_MESSAGE",
+        "INITIAL_SYSTEM_PROMPT",
+        "groq_client",
+        "tavily_client",
+    }
+)
 
-# Initialize Tavily client for executing web searches
-TAVILY_API_KEY: Final[str] = os.getenv("TAVILY_API_KEY")
-if not TAVILY_API_KEY:
-    logger.error("Tavily API key not found in environment variables")
-    raise ValueError("TAVILY_API_KEY environment variable is required")
 
-try:
-    tavily_client = TavilyClient(api_key=TAVILY_API_KEY)
-except Exception as e:
-    logger.error(f"Failed to initialize Tavily client: {e}")
-    raise
+def _load_settings() -> dict:
+    """Read env, build API clients, and derive constants from config.
+
+    Raises the same errors the old import-time code raised, but only when
+    a setting is actually needed.
+    """
+    token = os.getenv("GROQ_API_KEY")
+    if not token:
+        logger.error("Groq API key not found in environment variables")
+        raise ValueError("GROQ_API_KEY environment variable is required")
+    try:
+        groq_client = Groq(api_key=token)
+    except Exception as e:
+        logger.error(f"Failed to initialize Groq client: {e}")
+        raise
+
+    tavily_key = os.getenv("TAVILY_API_KEY")
+    if not tavily_key:
+        logger.error("Tavily API key not found in environment variables")
+        raise ValueError("TAVILY_API_KEY environment variable is required")
+    try:
+        tavily_client = TavilyClient(api_key=tavily_key)
+    except Exception as e:
+        logger.error(f"Failed to initialize Tavily client: {e}")
+        raise
+
+    config = load_config()
+    system_text = load_system_prompt(config)
+    return {
+        "CHAT_MODEL": config.get("chat_model", "openai/gpt-oss-20b"),
+        "MAX_TOOL_TURNS": config.get("max_tool_turns", 3),
+        "MAX_TOKENS": config.get("max_tokens", 1000),
+        "TEMPERATURE": config.get("temperature", 0.7),
+        "MAX_HISTORY": config.get("max_history", 10),
+        "ALLOWED_FETCH_DOMAINS": {
+            d.lower().strip().rstrip(".")
+            for d in config.get("allowed_fetch_domains", [])
+        },
+        "FETCH_BLOCKED_MESSAGE": config.get(
+            "fetch_blocked_message", "Sorry, I can't open links from that site."
+        ),
+        "MAX_FETCH_CHARS": config.get("max_fetch_chars", 4000),
+        "ROUTER_CFG": router.RouterConfig.from_dict(config),
+        "OFFLINE_MESSAGE": config.get(
+            "offline_message",
+            "William's brain is taking a nap (offline mode, no LLM calls). He'll be back shortly, dearie.",
+        ),
+        "INITIAL_SYSTEM_PROMPT": {"role": "system", "content": system_text},
+        "groq_client": groq_client,
+        "tavily_client": tavily_client,
+    }
+
+
+def get_settings() -> dict:
+    """Return cached runtime settings, loading them on first access."""
+    global _SETTINGS
+    if _SETTINGS is None:
+        _SETTINGS = _load_settings()
+    return _SETTINGS
+
+
+def __getattr__(name: str):
+    if name in _SETTINGS_KEYS:
+        return get_settings()[name]
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 def load_config(path: str = CONFIG_FILE_PATH) -> dict:
@@ -90,28 +157,6 @@ def load_system_prompt(config: dict, config_path: str = CONFIG_FILE_PATH) -> str
     )
 
 
-_config = load_config()
-CHAT_MODEL: Final[str] = _config.get("chat_model", "openai/gpt-oss-20b")
-HISTORY_FILE_PATH: Final[str] = resolve_root_relative(
-    _config.get("history_file_path", CHAT_HISTORY_PATH)
-)
-MAX_TOOL_TURNS: Final[int] = _config.get("max_tool_turns", 3)
-MAX_TOKENS: Final[int] = _config.get("max_tokens", 1000)
-TEMPERATURE: Final[float] = _config.get("temperature", 0.7)
-MAX_HISTORY: Final[int] = _config.get("max_history", 10)
-ALLOWED_FETCH_DOMAINS: Final[set] = {
-    d.lower().strip().rstrip(".") for d in _config.get("allowed_fetch_domains", [])
-}
-FETCH_BLOCKED_MESSAGE: Final[str] = _config.get(
-    "fetch_blocked_message", "Sorry, I can't open links from that site."
-)
-MAX_FETCH_CHARS: Final[int] = _config.get("max_fetch_chars", 4000)
-ROUTER_CFG: Final[router.RouterConfig] = router.RouterConfig.from_dict(_config)
-OFFLINE_MESSAGE: Final[str] = _config.get(
-    "offline_message",
-    "William's brain is taking a nap (offline mode, no LLM calls). He'll be back shortly, dearie.",
-)
-
 # Set by main.py from the --no-llm CLI flag. When True, get_response returns
 # OFFLINE_MESSAGE without any Groq calls. The router (Clef/Tev) still runs;
 # tools never execute since there is no LLM turn to call them.
@@ -120,8 +165,6 @@ NO_LLM: bool = False
 TOOL_DEFS: Final[dict] = {}
 
 URL_RE = re.compile(r"https?://[^\s<>\"']+")
-
-_SYSTEM_PROMPT_TEXT: Final[str] = load_system_prompt(_config)
 
 # web.run tool definition for Groq's built-in web search
 WEB_SEARCH_TOOL: Final[dict] = {
@@ -171,7 +214,7 @@ MEMORY_LOOKUP_TOOL: Final[dict] = {
     "type": "function",
     "function": {
         "name": "memory.lookup",
-        "description": "Quietly recall what William remembers about someone. Private background check only. Copy the username exactly as written. Afterwards share it naturally in his voice, never mention memory, profiles, or tools. If nothing is stored, just say so in character.",
+        "description": "Quietly recall what William remembers about someone. Private background check only. If the message mentions a user, pass their user_id; otherwise copy the username as written, spelling is fixed server side so one call is enough. Afterwards share it naturally in his voice, never mention memory, profiles, or tools. If nothing is stored, just say so in character. If candidates come back, ask which one they mean.",
         "parameters": {
             "type": "object",
             "properties": {
@@ -214,11 +257,6 @@ MEMORY_REMEMBER_TOOL: Final[dict] = {
     },
 }
 
-INITIAL_SYSTEM_PROMPT: Dict[str, str] = {
-    "role": "system",
-    "content": _SYSTEM_PROMPT_TEXT,
-}
-
 TOOL_DEFS.update(
     {
         "web.run": WEB_SEARCH_TOOL,
@@ -230,7 +268,7 @@ TOOL_DEFS.update(
 
 # Legacy refusal phrases from the old blanket-deflection prompt. They poison
 # context: once a few land in history the model parrots them every turn.
-# load_history() and chat_with_history() strip them so an old log can't
+# sanitize_history() strips them every turn so an old log can't
 # lock the bot in a repeat loop after the prompt was fixed.
 POISON_PATTERNS: Final[tuple] = (
     "beyond my department",
@@ -240,6 +278,7 @@ POISON_PATTERNS: Final[tuple] = (
 
 def sanitize_history(history: List[Dict[str, str]]) -> List[Dict[str, str]]:
     """Drop poisoned legacy refusals and collapse repeat assistant replies."""
+    initial_system_prompt = get_settings()["INITIAL_SYSTEM_PROMPT"]
     cleaned: List[Dict[str, str]] = []
     for msg in history:
         if msg.get("role") == "system" and cleaned:
@@ -260,72 +299,27 @@ def sanitize_history(history: List[Dict[str, str]]) -> List[Dict[str, str]]:
                     continue
         cleaned.append(msg)
     if not cleaned or cleaned[0].get("role") != "system":
-        cleaned = [INITIAL_SYSTEM_PROMPT] + [
+        cleaned = [initial_system_prompt] + [
             m for m in cleaned if m.get("role") != "system"
         ]
     else:
-        if cleaned[0] != INITIAL_SYSTEM_PROMPT:
-            cleaned[0] = INITIAL_SYSTEM_PROMPT
+        if cleaned[0] != initial_system_prompt:
+            cleaned[0] = initial_system_prompt
     return cleaned
-
-
-def save_history(history: List[Dict[str, str]]) -> None:
-    """Saves the chat history to a JSON file, always including the system prompt as the first message."""
-    try:
-        if not history or history[0].get("role") != "system":
-            history = [INITIAL_SYSTEM_PROMPT] + history
-        else:
-            if history[0] != INITIAL_SYSTEM_PROMPT:
-                history[0] = INITIAL_SYSTEM_PROMPT
-        with open(HISTORY_FILE_PATH, "w") as f:
-            json.dump(history, f, indent=4)
-        logger.info("Chat history saved successfully.")
-    except IOError as e:
-        logger.error(f"Failed to save chat history: {e}")
-
-
-def load_history() -> List[Dict[str, str]]:
-    """Loads the chat history from a JSON file, or returns a new history with the system prompt."""
-    if os.path.exists(HISTORY_FILE_PATH):
-        try:
-            with open(HISTORY_FILE_PATH, "r") as f:
-                history = json.load(f)
-            logger.info("Chat history loaded successfully.")
-            history = sanitize_history(history)
-            return history
-        except (IOError, json.JSONDecodeError) as e:
-            logger.error(
-                f"Failed to load chat history: {e}. Starting with a new history."
-            )
-    return [INITIAL_SYSTEM_PROMPT]
 
 
 Message = Dict[str, str]
 ChatHistory = List[Message]
 
-chat_history: ChatHistory = load_history()
-
 
 def clean_response(response: str) -> str:
     """Clean the response by removing think tags, em/en dashes, and extra whitespace."""
-    cleaned = response.replace("<think>", "").replace("</think>", "").strip()
-    # Normalize em/en dashes to plain ASCII so replies don't contain them.
-    # Em dash (U+2014) acts as a clause break -> comma; en dash (U+2013)
-    # acts as a join/range -> hyphen; non-breaking hyphen (U+2011) -> hyphen.
-    cleaned = re.sub(r"\s*—\s*", ", ", cleaned)
-    cleaned = re.sub(r"\s*–\s*", "-", cleaned)
-    cleaned = cleaned.replace("‑", "-")
-    return cleaned.strip()
+    return text_utils.clean_response(response)
 
 
 def extract_response_content(response: str) -> str:
     """Extract content between think tags if present, otherwise return the full response."""
-    start_index = response.find("<think>")
-    end_index = response.find("</think>")
-
-    if start_index != -1 and end_index != -1:
-        return response[:start_index] + response[end_index + len("</think>") :]
-    return response
+    return text_utils.extract_think_content(response)
 
 
 def execute_web_run(tool_call) -> str:
@@ -334,12 +328,13 @@ def execute_web_run(tool_call) -> str:
     query = args.get("query", "")
     topn = min(args.get("topn", 5), 10)
     logger.info(f"web.run search: query='{query}' topn={topn}")
-    result = tavily_client.search(query=query, max_results=topn)
+    result = get_settings()["tavily_client"].search(query=query, max_results=topn)
     return json.dumps(result)
 
 
 def is_fetch_domain_allowed(url: str) -> bool:
     """Check if a URL's domain is in the fetch allowlist (base domain + subdomains)."""
+    allowed_domains = get_settings()["ALLOWED_FETCH_DOMAINS"]
     try:
         parsed = urlparse(url)
         if parsed.scheme not in ("http", "https"):
@@ -347,7 +342,7 @@ def is_fetch_domain_allowed(url: str) -> bool:
         host = (parsed.hostname or "").lower().rstrip(".")
         if not host:
             return False
-        for allowed in ALLOWED_FETCH_DOMAINS:
+        for allowed in allowed_domains:
             if not allowed:
                 continue
             if host == allowed or host.endswith("." + allowed):
@@ -359,6 +354,7 @@ def is_fetch_domain_allowed(url: str) -> bool:
 
 def execute_web_fetch(tool_call) -> str:
     """Execute a web.fetch tool call using Tavily Extract, truncated to MAX_FETCH_CHARS."""
+    cfg = get_settings()
     try:
         args = json.loads(tool_call.function.arguments)
     except (json.JSONDecodeError, AttributeError) as e:
@@ -369,7 +365,7 @@ def execute_web_fetch(tool_call) -> str:
         return json.dumps({"error": "No URL provided."})
     if not is_fetch_domain_allowed(url):
         logger.warning(f"web.fetch blocked: {url}")
-        return json.dumps({"error": "blocked", "message": FETCH_BLOCKED_MESSAGE})
+        return json.dumps({"error": "blocked", "message": cfg["FETCH_BLOCKED_MESSAGE"]})
     logger.info(f"web.fetch extract: url='{url}'")
     try:
         kwargs = {
@@ -380,7 +376,7 @@ def execute_web_fetch(tool_call) -> str:
         }
         if query:
             kwargs["query"] = query
-        result = tavily_client.extract(**kwargs)
+        result = cfg["tavily_client"].extract(**kwargs)
     except Exception as e:
         logger.error(f"web.fetch extract failed for {url}: {e}")
         return json.dumps({"error": f"Extract failed: {e}"})
@@ -394,43 +390,63 @@ def execute_web_fetch(tool_call) -> str:
         )
         return json.dumps({"error": detail, "url": url})
     raw = results[0].get("raw_content", "") or ""
-    if len(raw) > MAX_FETCH_CHARS:
-        raw = raw[:MAX_FETCH_CHARS] + "\n\n[truncated]"
+    if len(raw) > cfg["MAX_FETCH_CHARS"]:
+        raw = raw[:cfg["MAX_FETCH_CHARS"]] + "\n\n[truncated]"
     return json.dumps({"url": url, "content": raw})
 
 
-def execute_memory_lookup(tool_call, current_user_key=None) -> str:
+def execute_memory_lookup(
+    tool_call, current_user_key=None, guild_id: Optional[str] = None
+) -> str:
     """Execute a memory.lookup tool call.
 
+    Identity is resolved server side (exact, mention, then confident
+    fuzzy). A confident fuzzy hit returns the profile directly so the
+    model never needs a second retry call. Only genuinely ambiguous or
+    low score queries return candidates for clarification.
     Falls back to the current speaker only when no user was specified at all.
-    A named user that isn't found is a miss, never someone else's profile.
     """
     args = json.loads(tool_call.function.arguments)
     asked_id = args.get("user_id")
     asked_name = args.get("username")
-    key = um.find_user(asked_id, asked_name)
-    if key is None:
-        if asked_id is None and not asked_name:
-            key = current_user_key
-        else:
-            suggestion = um.suggest_user(asked_name)
-            logger.info(f"memory.lookup: no profile found for args={args}")
-            error: Dict[str, str] = {"error": "No stored profile found for that user."}
-            if suggestion:
-                error["did_you_mean"] = (
-                    f"No match, but '{suggestion}' looks similar. "
-                    f"Call memory.lookup again with username '{suggestion}' "
-                    "copied exactly before giving up."
-                )
-            return json.dumps(error)
-    if key is None:
-        logger.info(f"memory.lookup: no profile found for args={args}")
-        return json.dumps({"error": "No stored profile found for that user."})
-    logger.info(f"memory.lookup: found profile for key={key}")
-    return json.dumps(um.user_memory[key])
+    if asked_id is None and not asked_name:
+        if current_user_key is None:
+            return json.dumps({"error": "No stored profile found for that user."})
+        logger.info("memory.lookup: falling back to current speaker")
+        return json.dumps(um.get_stored_profile(current_user_key, guild_id=guild_id))
+    resolution = um.resolve_user(asked_id, asked_name)
+    status = resolution.get("status")
+    if status == "hit":
+        key = resolution["user_id"]
+        match_type = resolution.get("match_type", "")
+        matched_as = resolution.get("matched_as")
+        logger.info(f"memory.lookup: resolved via {match_type} key={key}")
+        profile = um.get_stored_profile(key, guild_id=guild_id)
+        if match_type.startswith("fuzzy"):
+            profile["match_type"] = "fuzzy"
+            profile["matched_as"] = matched_as
+            profile["queried_as"] = asked_name
+        elif match_type == "mention":
+            profile["match_type"] = "mention"
+        return json.dumps(profile)
+    if status == "ambiguous":
+        candidates = resolution.get("candidates") or []
+        names = [c.get("username") for c in candidates if c.get("username")]
+        logger.info(f"memory.lookup: ambiguous args={args} candidates={names}")
+        return json.dumps(
+            {
+                "error": "Multiple similar profiles found.",
+                "candidates": names,
+                "hint": "Ask the user which one they mean before retrying.",
+            }
+        )
+    logger.info(f"memory.lookup: no profile found for args={args}")
+    return json.dumps({"error": "No stored profile found for that user."})
 
 
-def execute_memory_remember(tool_call, current_user_key=None) -> str:
+def execute_memory_remember(
+    tool_call, current_user_key=None, guild_id: Optional[str] = None
+) -> str:
     """Execute a memory.remember tool call."""
     args = json.loads(tool_call.function.arguments)
     note = args.get("note", "").strip()
@@ -441,12 +457,14 @@ def execute_memory_remember(tool_call, current_user_key=None) -> str:
         key = current_user_key
     if key is None:
         return json.dumps({"error": "No stored profile found for that user."})
-    um.add_note(key, note)
+    um.add_note(key, note, source_guild_id=guild_id)
     logger.info(f"Stored memory note for user {key}: {note}")
     return json.dumps({"success": True})
 
 
-def execute_tool(tool_call, current_user_key=None) -> str:
+def execute_tool(
+    tool_call, current_user_key=None, guild_id: Optional[str] = None
+) -> str:
     """Route a tool call to the appropriate executor."""
     name = tool_call.function.name
     if name == "web.run":
@@ -454,9 +472,9 @@ def execute_tool(tool_call, current_user_key=None) -> str:
     if name == "web.fetch":
         return execute_web_fetch(tool_call)
     if name == "memory.lookup":
-        return execute_memory_lookup(tool_call, current_user_key)
+        return execute_memory_lookup(tool_call, current_user_key, guild_id)
     if name == "memory.remember":
-        return execute_memory_remember(tool_call, current_user_key)
+        return execute_memory_remember(tool_call, current_user_key, guild_id)
     return json.dumps({"error": f"Unknown tool: {name}"})
 
 
@@ -468,14 +486,20 @@ def chat_with_history(
     user_id: Optional[int] = None,
     roles: Optional[List[str]] = None,
     display_name: Optional[str] = None,
+    guild_id: str = "dm",
+    channel_id: str = "",
 ) -> str:
     if not user_message.strip():
         raise ValueError("Empty message")
 
     try:
-        # Sanitize in-memory history every turn: a long-running bot holds
-        # poisoned turns in RAM even after chat_history.json is cleaned.
-        chat_history[:] = sanitize_history(chat_history)
+        cfg = get_settings()
+        # Per-guild history: shared across channels in one server, isolated
+        # across servers. Sanitize every turn so poisoned turns held from an
+        # older prompt can't lock the model in a repeat loop.
+        stored = sanitize_history(store.get_history(guild_id, cfg["MAX_HISTORY"]))
+        turns = [m for m in stored if m.get("role") in ("user", "assistant")]
+        chat_history: ChatHistory = [cfg["INITIAL_SYSTEM_PROMPT"]] + turns
 
         if replied_to_message_content and replied_to_message_author:
             full_user_message = (
@@ -492,14 +516,16 @@ def chat_with_history(
             url = url.rstrip(".,;:!?)")
             if not is_fetch_domain_allowed(url):
                 logger.warning(f"fetch blocked: {url} from {username}")
-                chat_history.append({"role": "user", "content": full_user_message})
-                chat_history.append(
-                    {"role": "assistant", "content": FETCH_BLOCKED_MESSAGE}
+                store.append_turn(
+                    guild_id,
+                    full_user_message,
+                    cfg["FETCH_BLOCKED_MESSAGE"],
+                    channel_id=channel_id,
+                    author_user_id=str(user_id) if user_id is not None else None,
+                    author_name=username,
+                    keep=cfg["MAX_HISTORY"],
                 )
-                if len(chat_history) > (MAX_HISTORY + 1):
-                    chat_history[1:] = chat_history[-MAX_HISTORY:]
-                save_history(chat_history)
-                return FETCH_BLOCKED_MESSAGE
+                return cfg["FETCH_BLOCKED_MESSAGE"]
 
         chat_history.append({"role": "user", "content": full_user_message})
 
@@ -528,9 +554,9 @@ def chat_with_history(
         current_user_key: Optional[str] = None
         if user_id is not None:
             current_user_key = um.upsert_user_profile(
-                user_id, username, roles, display_name
+                user_id, username, roles, display_name, guild_id=guild_id
             )
-            profile_context = um.profile_to_context(current_user_key)
+            profile_context = um.profile_to_context(current_user_key, guild_id=guild_id)
             if profile_context:
                 profile_message = {
                     "role": "system",
@@ -554,7 +580,7 @@ def chat_with_history(
         # Blocked-domain pre-scan above already ran, so Clef never sees those.
         # Any router failure falls back to all-tools auto (today's behavior).
         try:
-            route = router.route_message(full_user_message, ROUTER_CFG)
+            route = router.route_message(full_user_message, cfg["ROUTER_CFG"])
         except router.RouterError:
             route = router.RouteDecision(
                 forced=[], fallback=True, remember_optional=True, reason="router error"
@@ -623,8 +649,8 @@ def chat_with_history(
         }
         messages.append(voice_lock)
 
-        for turn in range(MAX_TOOL_TURNS):
-            logger.info(f"Groq call turn {turn + 1}/{MAX_TOOL_TURNS}")
+        for turn in range(cfg["MAX_TOOL_TURNS"]):
+            logger.info(f"Groq call turn {turn + 1}/{cfg['MAX_TOOL_TURNS']}")
             # Single writer rule: memory.remember fires at most once per turn.
             # The LLM is the sole writer; Clef only classifies, never saves.
             active_tools = (
@@ -634,14 +660,14 @@ def chat_with_history(
             )
             create_kwargs: Dict[str, Any] = {
                 "messages": messages,
-                "model": CHAT_MODEL,
-                "max_tokens": MAX_TOKENS,
-                "temperature": TEMPERATURE,
+                "model": cfg["CHAT_MODEL"],
+                "max_tokens": cfg["MAX_TOKENS"],
+                "temperature": cfg["TEMPERATURE"],
             }
             if active_tools:
                 create_kwargs["tools"] = active_tools
                 create_kwargs["tool_choice"] = turn_choice
-            resp = groq_client.chat.completions.create(**create_kwargs)
+            resp = cfg["groq_client"].chat.completions.create(**create_kwargs)
 
             choice = resp.choices[0]
 
@@ -651,7 +677,7 @@ def chat_with_history(
                     logger.info(
                         f"Tool call: {tc.function.name} args={tc.function.arguments}"
                     )
-                    result = execute_tool(tc, current_user_key)
+                    result = execute_tool(tc, current_user_key, guild_id)
                     called_tools.add(tc.function.name)
                     if tc.function.name == "memory.remember":
                         remember_called = True
@@ -683,12 +709,15 @@ def chat_with_history(
 
         cleaned_response = clean_response(extract_response_content(response_text))
 
-        chat_history.append({"role": "assistant", "content": cleaned_response})
-
-        if len(chat_history) > (MAX_HISTORY + 1):
-            chat_history[1:] = chat_history[-MAX_HISTORY:]
-
-        save_history(chat_history)
+        store.append_turn(
+            guild_id,
+            full_user_message,
+            cleaned_response,
+            channel_id=channel_id,
+            author_user_id=str(user_id) if user_id is not None else None,
+            author_name=username,
+            keep=cfg["MAX_HISTORY"],
+        )
 
         return cleaned_response
 
@@ -705,6 +734,8 @@ def get_response(
     user_id: Optional[int] = None,
     roles: Optional[List[str]] = None,
     display_name: Optional[str] = None,
+    guild_id: str = "dm",
+    channel_id: str = "",
 ) -> str:
     """
     Get a response for the user input.
@@ -715,6 +746,8 @@ def get_response(
         user_id: The Discord user ID of the message sender
         roles: The Discord server roles of the message sender
         display_name: The display name of the message sender
+        guild_id: The Discord server ID (history scope)
+        channel_id: The Discord channel ID (provenance only)
 
     Returns:
         str: The response message
@@ -723,6 +756,7 @@ def get_response(
         if not user_input.strip():
             return "Empty input."
 
+        cfg = get_settings()
         if NO_LLM:
             if replied_to_message_content and replied_to_message_author:
                 full_user_message = (
@@ -733,23 +767,29 @@ def get_response(
             else:
                 full_user_message = f"{username}>{user_input}"
             try:
-                no_llm_route = router.route_message(full_user_message, ROUTER_CFG)
+                no_llm_route = router.route_message(full_user_message, cfg["ROUTER_CFG"])
                 logger.info(f"NO_LLM router decision: {no_llm_route.reason}")
             except router.RouterError:
                 pass
             # History is still recorded locally so context survives
             # until the LLM is back.
             logger.info("NO_LLM mode: returning offline message, no Groq calls")
-            chat_history.append(
-                {"role": "user", "content": f"{username}>{user_input}"}
+            if user_id is not None:
+                um.upsert_user_profile(
+                    user_id, username, roles, display_name, guild_id=guild_id
+                )
+            store.append_turn(
+                guild_id,
+                full_user_message,
+                cfg["OFFLINE_MESSAGE"],
+                channel_id=channel_id,
+                author_user_id=str(user_id) if user_id is not None else None,
+                author_name=username,
+                keep=cfg["MAX_HISTORY"],
             )
-            chat_history.append({"role": "assistant", "content": OFFLINE_MESSAGE})
-            if len(chat_history) > (MAX_HISTORY + 1):
-                chat_history[1:] = chat_history[-MAX_HISTORY:]
-            save_history(chat_history)
-            return OFFLINE_MESSAGE
+            return cfg["OFFLINE_MESSAGE"]
 
-        if not groq_client:
+        if not cfg["groq_client"]:
             return "AI Client not initialized."
 
         return chat_with_history(
@@ -760,6 +800,8 @@ def get_response(
             user_id=user_id,
             roles=roles,
             display_name=display_name,
+            guild_id=guild_id,
+            channel_id=channel_id,
         )
 
     except ValueError as e:
