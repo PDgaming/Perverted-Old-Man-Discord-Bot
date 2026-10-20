@@ -73,7 +73,7 @@ def clean_last_thought():
 def test_posts_to_random_channel(monkeypatch):
     calls = []
     monkeypatch.setattr(
-        responses, "get_settings", lambda: _groq_reply("Eh. Crossword's being rude today.", calls)
+        responses, "get_settings", lambda: _groq_reply("Forty years of teaching and I still lose my reading glasses.", calls)
     )
     monkeypatch.setattr(
         random_thoughts, "_load_thought_prompt", lambda: "SYSTEM PROMPT"
@@ -84,8 +84,8 @@ def test_posts_to_random_channel(monkeypatch):
     posted = asyncio.run(random_thoughts.post_random_thought(client, [123]))
 
     assert posted is True
-    assert channel.sent == ["Eh. Crossword's being rude today."]
-    assert random_thoughts._LAST_THOUGHT == "Eh. Crossword's being rude today."
+    assert channel.sent == ["Forty years of teaching and I still lose my reading glasses."]
+    assert random_thoughts._LAST_THOUGHT == "Forty years of teaching and I still lose my reading glasses."
     # One turn: system prompt from file, user turn asking for a thought.
     create = calls[0]
     assert create["model"] == "test/model"
