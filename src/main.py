@@ -109,6 +109,18 @@ def _get_channel_ids(*names: str) -> frozenset[int]:
     return frozenset(ids)
 
 
+def _get_channel_ids_optional(*names: str) -> frozenset[int]:
+    """Like _get_channel_ids, but returns an empty frozenset when none of
+    the vars is set. Used for strictly opt-in features; the bot still
+    boots when the var is missing and the feature simply stays off.
+    A set variable holding malformed values still exits hard.
+    """
+    if not any(os.getenv(name) for name in names):
+        return frozenset()
+    return _get_channel_ids(*names)
+
+
+
 # Lazily loaded startup settings. Importing this module must not take the
 # singleton lock, read config files, or exit; the first access to any key
 # below performs the load instead.
@@ -179,10 +191,8 @@ def _load_startup() -> dict:
         "PervertedOldMan_Channels": _get_channel_ids(
             "PERVERTED_OLD_MAN_CHANNEL_IDS", "PERVERTED_OLD_MAN_CHANNEL_ID"
         ),
-        "RandomThoughts_Channels": _get_channel_ids(
-            "RANDOM_THOUGHT_CHANNEL_IDS",
-            "PERVERTED_OLD_MAN_CHANNEL_IDS",
-            "PERVERTED_OLD_MAN_CHANNEL_ID",
+        "RandomThoughts_Channels": _get_channel_ids_optional(
+            "RANDOM_THOUGHT_CHANNEL_IDS"
         ),
         "RandomThoughts_Enabled": bool(rt.get("enabled", True)),
         "RandomThoughts_Min_Minutes": rt_min,
