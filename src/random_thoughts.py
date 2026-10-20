@@ -23,6 +23,12 @@ logger = logging.getLogger(__name__)
 
 _THOUGHT_PROMPT_PATH = "prompts/random_thought.md"
 
+# gpt-oss spends its output budget on the reasoning channel first. The
+# casual chat path reasons little, but the thought prompt makes the model
+# deliberate, so cap the analysis and reserve a floor for the final text.
+_THOUGHT_REASONING_EFFORT = "low"
+_THOUGHT_MIN_MAX_TOKENS = 2000
+
 # Last thought actually posted, used to avoid repeating ourselves
 # back-to-back. Module-level state on purpose: one process, one bot.
 _LAST_THOUGHT: str | None = None
@@ -46,8 +52,9 @@ def _call_groq(cfg: dict, messages: list[dict]) -> str:
     resp = cfg["groq_client"].chat.completions.create(
         messages=messages,
         model=cfg["CHAT_MODEL"],
-        max_tokens=cfg["MAX_TOKENS"],
+        max_tokens=max(int(cfg["MAX_TOKENS"]), _THOUGHT_MIN_MAX_TOKENS),
         temperature=cfg["TEMPERATURE"],
+        reasoning_effort=_THOUGHT_REASONING_EFFORT,
     )
     choice = resp.choices[0]
     text = (choice.message.content or "").strip()
