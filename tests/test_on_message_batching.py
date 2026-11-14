@@ -203,6 +203,25 @@ def test_reply_to_bot_passes_first_context(bot_env, monkeypatch):
     asyncio.run(run())
 
 
+def test_missing_replied_to_bot_message_is_not_buffered(bot_env, monkeypatch):
+    async def run():
+        author = FakeAuthor(10, "alice")
+        channel = FakeChannel(100)
+        monkeypatch.setattr(main.discord_helpers, "extract_role_names", lambda a: [])
+
+        async def fake_fetch(c, i):
+            return None
+
+        monkeypatch.setattr(main.discord_helpers, "fetch_message_or_none", fake_fetch)
+        msg = FakeMessage("reply", author, channel, reference=FakeRef(5))
+        await main.on_message(msg)
+        await asyncio.sleep(0.05)
+        assert bot_env["sent"] == []
+
+    asyncio.run(run())
+
+
+
 def test_sliding_window_resets_delay(bot_env, monkeypatch):
     async def run():
         author = FakeAuthor(10, "alice")

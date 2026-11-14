@@ -1085,6 +1085,7 @@ async def on_message(message: Message) -> None:
         return
 
     guild = getattr(message, "guild", None)
+    logger.info(f"[{channel}] {username}: {user_message}")
     logger.info(f"[{channel}] {username}: Buffering message for debounce.")
     await get_message_buffer().add(
         channel_id=message.channel.id,
