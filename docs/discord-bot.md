@@ -14,9 +14,13 @@ Logs go to stdout and `logs/bot.log`.
 
 ## How William listens
 
-`on_message` only cares about one channel, `PervertedOldMan_Channel` in `src/main.py`. Everything else is ignored. Messages from the bot itself are ignored.
+`on_message` only cares about configured channels, `PERVERTED_OLD_MAN_CHANNEL_IDS` (legacy `PERVERTED_OLD_MAN_CHANNEL_ID` is also accepted). Everything else is ignored. Messages from the bot itself are ignored.
 
-If a message is a reply, the bot fetches the original message and passes its text and author to the LLM. That is how William follows reply threads. Deleted originals just log a warning.
+Qualifying channel messages are debounced per `(channel, author)` before one LLM turn is sent. Each surviving message resets the timer (default 3 seconds, `message_batch_delay_seconds` in `config/config.json`). When the window expires, survivor texts are joined with a blank line and sent once through the normal `send_message`/`get_response` path. `!ignore`, filler, reply-to-other-user, and missing replied-to-bot message cases are handled per message as before and do not enter the batch. Prohibited-word refusals are still sent immediately for that message. If a batch contains reply context, the first surviving reply context is used.
+
+Different users and different channels never share a batch. `/grandpa` remains immediate and is not debounced. If the first surviving message in a batch starts with `?`, the combined batch is treated as a private reply and the `?` is stripped by the normal send path.
+
+If a message is a reply to William, the bot fetches the original message and passes its text and author to the LLM. That is how William follows reply threads. Deleted originals just log a warning.
 
 ## Slash commands
 
@@ -30,7 +34,7 @@ If a message is a reply, the bot fetches the original message and passes its tex
 
 `send_chunked_message` splits William's reply on periods, question marks, and newlines, then sends each piece as its own Discord message. That is why he talks in bursts instead of paragraphs. Empty replies get an "I don't have a response for that" fallback.
 
-Starting a channel message with `?` sends the reply by DM instead of in channel. The `?` itself is stripped before the LLM sees it.
+Starting a channel message with `?` sends the reply by DM instead of in channel. The `?` itself is stripped before the LLM sees it. For debounced channel batches, a leading `?` on the first surviving message makes the whole flushed batch private.
 
 ## Filters
 

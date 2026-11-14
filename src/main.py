@@ -27,6 +27,7 @@ import shlex
 import psutil
 import prctl
 import fcntl
+from message_buffer import FlushPayload, MessageDebounceBuffer
 
 ensure_runtime_dirs()
 
@@ -144,6 +145,7 @@ _STARTUP_KEYS = frozenset(
         "MC_TERMINAL_EMULATOR",
         "MC_TERMINAL_ARGS",
         "MC_TERMINAL_WORKSPACE",
+        "Message_Batch_Delay_Seconds",
     }
 )
 
@@ -170,6 +172,21 @@ def _load_random_thoughts_intervals(rt: dict) -> tuple[float, float]:
             float(rt.get("max_seconds", 0)) / 60.0,
         )
     return float(rt.get("min_minutes", 180)), float(rt.get("max_minutes", 360))
+
+
+def _load_message_batch_delay_seconds() -> float:
+    try:
+        with open(CONFIG_FILE_PATH, "r") as f:
+            cfg = json.load(f)
+    except Exception:
+        return 3.0
+    try:
+        value = float(cfg.get("message_batch_delay_seconds", 3.0))
+    except (TypeError, ValueError):
+        return 3.0
+    if value < 0:
+        return 3.0
+    return value
 
 
 def _load_startup() -> dict:
@@ -207,6 +224,7 @@ def _load_startup() -> dict:
         "MC_TERMINAL_EMULATOR": mc["terminal_emulator"],
         "MC_TERMINAL_ARGS": mc["terminal_args"],
         "MC_TERMINAL_WORKSPACE": str(mc.get("terminal_workspace", "9")),
+        "Message_Batch_Delay_Seconds": _load_message_batch_delay_seconds(),
     }
 
 
@@ -242,6 +260,7 @@ MC_TUNNEL_COMMAND: str
 MC_TERMINAL_EMULATOR: str
 MC_TERMINAL_ARGS: list
 MC_TERMINAL_WORKSPACE: str
+Message_Batch_Delay_Seconds: float
 
 intents: Intents = Intents.default()
 intents.message_content = True
@@ -320,6 +339,40 @@ async def send_message(
     except Exception as e:
         logger.error(f"Error sending message: {e}")
         await message.channel.send("An error occurred while processing your message.")
+
+
+_MESSAGE_BUFFER: MessageDebounceBuffer | None = None
+
+
+async def _flush_message_batch(payload: FlushPayload) -> None:
+    replied_to_message_content = None
+    replied_to_message_author = None
+    if payload.reply_context is not None:
+        replied_to_message_content = payload.reply_context.content
+        replied_to_message_author = payload.reply_context.author
+    await send_message(
+        payload.target_message,
+        payload.text,
+        replied_to_message_content,
+        replied_to_message_author,
+        payload.username,
+        user_id=payload.user_id,
+        roles=payload.roles,
+        display_name=payload.display_name,
+        guild_id=payload.guild_id,
+        channel_id=payload.channel_id_str,
+    )
+
+
+def get_message_buffer() -> MessageDebounceBuffer:
+    global _MESSAGE_BUFFER
+    if _MESSAGE_BUFFER is None:
+        delay = get_startup().get("Message_Batch_Delay_Seconds", 3.0)
+        _MESSAGE_BUFFER = MessageDebounceBuffer(
+            delay_seconds=delay, flush_callback=_flush_message_batch
+        )
+        logger.info("Message debounce buffer initialized (delay=%.3fs)", delay)
+    return _MESSAGE_BUFFER
 
 
 async def start_minecraft_server():
@@ -1031,19 +1084,21 @@ async def on_message(message: Message) -> None:
         )
         return
 
-    logger.info(f"[{channel}] {username}: {user_message}")
     guild = getattr(message, "guild", None)
-    await send_message(
-        message,
-        user_message,
-        replied_to_message_content,
-        replied_to_message_author,
-        username,
+    logger.info(f"[{channel}] {username}: Buffering message for debounce.")
+    await get_message_buffer().add(
+        channel_id=message.channel.id,
+        author_id=message.author.id,
+        text=user_message,
+        username=username,
         user_id=message.author.id,
         roles=discord_helpers.extract_role_names(message.author),
         display_name=getattr(message.author, "display_name", username),
         guild_id=str(guild.id) if guild is not None else "dm",
-        channel_id=str(message.channel.id),
+        channel_id_str=str(message.channel.id),
+        target_message=message,
+        reply_content=replied_to_message_content,
+        reply_author=replied_to_message_author,
     )
 
 

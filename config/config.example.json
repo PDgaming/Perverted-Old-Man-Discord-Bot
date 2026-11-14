@@ -47,5 +47,6 @@
     "apnews.com"
   ],
   "fetch_blocked_message": "Sorry, I can't open links from that site.",
-  "max_fetch_chars": 4000
+  "max_fetch_chars": 4000,
+  "message_batch_delay_seconds": 3.0
 }

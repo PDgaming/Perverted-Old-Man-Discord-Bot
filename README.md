@@ -6,7 +6,7 @@ This is a Discord roleplay bot. It plays William Hartwell, a retired literature 
 
 William does four things.
 
-He chats in a dedicated channel. You write something, he answers in short back and forth messages instead of one big wall of text.
+He chats in dedicated channels. Rapid messages from the same person in the same channel are briefly debounced and combined into one turn, then he answers in short back and forth messages instead of one big wall of text. Different people stay separate.
 
 He answers anywhere through a slash command. Type `/grandpa` plus your message in any channel and he replies there.
 
