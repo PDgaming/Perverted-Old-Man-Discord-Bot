@@ -20,10 +20,15 @@ FILLER_PATTERN = re.compile(
     re.IGNORECASE,
 )
 
+# A message that is only a user mention (e.g. <@123> or <@!123>).
+MENTION_ONLY_PATTERN = re.compile(r"^\s*(?:<@!?\d+>\s*)+$")
+
 
 def classify(text: str) -> str:
     """Classify an incoming message for the content gates."""
     if text.strip().startswith(IGNORE_PREFIX):
+        return "ignore"
+    if MENTION_ONLY_PATTERN.match(text):
         return "ignore"
     if GF_PATTERN.search(text) and PRODEH_PATTERN.search(text):
         return "prohibited"

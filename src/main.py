@@ -311,26 +311,24 @@ async def send_message(
     user_message = user_message[1:] if is_private else user_message
 
     try:
-        # Stock typing indicator while the (sync) LLM turn runs.
-        async with message.channel.typing():
-            response: str = get_response(
-                user_message,
-                username,
-                replied_to_message_content,
-                replied_to_message_author,
-                user_id=user_id,
-                roles=roles,
-                display_name=display_name,
-                guild_id=guild_id,
-                channel_id=channel_id,
-            )
+        response: str = get_response(
+            user_message,
+            username,
+            replied_to_message_content,
+            replied_to_message_author,
+            user_id=user_id,
+            roles=roles,
+            display_name=display_name,
+            guild_id=guild_id,
+            channel_id=channel_id,
+        )
 
         # The answer itself is always normal text, chunked into bursts.
         if is_private:
-            await send_chunked_message(message.author, response)
+            await message.author.send(response)
             logger.info(f"Sent private chunked response to {username}")
         else:
-            await send_chunked_message(message.channel, response)
+            await message.channel.send(response)
             logger.info(f"Sent public chunked response in {message.channel}")
 
     except discord.errors.Forbidden as e:
@@ -350,7 +348,8 @@ async def _flush_message_batch(payload: FlushPayload) -> None:
     if payload.reply_context is not None:
         replied_to_message_content = payload.reply_context.content
         replied_to_message_author = payload.reply_context.author
-    await send_message(
+    # Fire-and-forget so Discord HTTP runs outside the timer task context.
+    asyncio.ensure_future(send_message(
         payload.target_message,
         payload.text,
         replied_to_message_content,
@@ -361,7 +360,7 @@ async def _flush_message_batch(payload: FlushPayload) -> None:
         display_name=payload.display_name,
         guild_id=payload.guild_id,
         channel_id=payload.channel_id_str,
-    )
+    ))
 
 
 def get_message_buffer() -> MessageDebounceBuffer:

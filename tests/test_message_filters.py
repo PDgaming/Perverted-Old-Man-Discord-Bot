@@ -50,3 +50,14 @@ def test_filler_case_insensitive():
 
 def test_longer_message_with_filler_word_sends():
     assert message_filters.classify("ok let's go fishing") == "send"
+
+
+def test_mention_only_ignored():
+    assert message_filters.classify("<@123456789012345678>") == "ignore"
+    assert message_filters.classify("<@!123456789012345678>") == "ignore"
+    assert message_filters.classify("  <@123456789012345678>  ") == "ignore"
+
+
+def test_mention_with_text_sends():
+    assert message_filters.classify("<@123456789012345678> hello") == "send"
+    assert message_filters.classify("hey <@123456789012345678>") == "send"
