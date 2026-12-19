@@ -391,7 +391,7 @@ def execute_web_fetch(tool_call) -> str:
         return json.dumps({"error": detail, "url": url})
     raw = results[0].get("raw_content", "") or ""
     if len(raw) > cfg["MAX_FETCH_CHARS"]:
-        raw = raw[:cfg["MAX_FETCH_CHARS"]] + "\n\n[truncated]"
+        raw = raw[: cfg["MAX_FETCH_CHARS"]] + "\n\n[truncated]"
     return json.dumps({"url": url, "content": raw})
 
 
@@ -612,22 +612,21 @@ def chat_with_history(
                 )
         else:
             turn_tools = [TOOL_DEFS[name] for name in route.forced]
-            if route.remember_optional and "memory.remember" not in route.forced:
+            if "memory.remember" not in route.forced and not remember_called:
                 turn_tools.append(MEMORY_REMEMBER_TOOL)
-            # NOTE: tool_choice "required" / named-function is not used: Groq
-            # hard-errors (400) when this model answers directly instead of
-            # calling. Enforcement is narrowing the tools list + this nudge.
             turn_choice = "auto"
             if route.forced:
+                forced_names = ", ".join(route.forced)
                 messages.append(
                     {
                         "role": "system",
                         "content": (
                             "Background note, not something the user said: this "
-                            "message needs a quick private check with "
-                            f"{', '.join(route.forced)} before you reply. Look "
-                            "it up quietly, then answer briefly as William in "
-                            "2-4 sentences. Never mention the check or the tools."
+                            f"message may need a quick private check with {forced_names} "
+                            "before you reply. If the user shared a fact worth keeping, "
+                            "save it quietly with memory.remember. Use only what you need, "
+                            "then answer briefly as William in 2-4 sentences. Never mention "
+                            "the check or the tools."
                         ),
                     }
                 )
@@ -658,6 +657,33 @@ def chat_with_history(
                 if remember_called
                 else turn_tools
             )
+            # Groq 400s if messages contain tool_calls for tools not present in
+            # request.tools. Keep any previously-called tool definitions so the
+            # conversation remains valid, but only expose them when needed.
+            referenced = {
+                tc.function.name
+                for m in messages
+                if getattr(m, "tool_calls", None)
+                for tc in m.tool_calls
+            }
+            referenced |= {
+                tc.get("function", {}).get("name")
+                for m in messages
+                if isinstance(m, dict) and m.get("role") == "assistant"
+                for tc in (m.get("tool_calls") or [])
+            }
+            if referenced:
+                active_names = {t["function"]["name"] for t in active_tools}
+                for name in referenced:
+                    if (
+                        name
+                        and name in TOOL_DEFS
+                        and name not in active_names
+                        and not (name == "memory.remember" and remember_called)
+                    ):
+                        active_tools.append(TOOL_DEFS[name])
+                        active_names.add(name)
+
             create_kwargs: Dict[str, Any] = {
                 "messages": messages,
                 "model": cfg["CHAT_MODEL"],
@@ -667,7 +693,19 @@ def chat_with_history(
             if active_tools:
                 create_kwargs["tools"] = active_tools
                 create_kwargs["tool_choice"] = turn_choice
-            resp = cfg["groq_client"].chat.completions.create(**create_kwargs)
+            try:
+                resp = cfg["groq_client"].chat.completions.create(**create_kwargs)
+            except Exception as e:
+                err = str(e)
+                if "tool_use_failed" in err or "not in request.tools" in err:
+                    logger.warning(
+                        f"Tool validation failed, retrying with all tools: {e}"
+                    )
+                    create_kwargs["tools"] = list(TOOL_DEFS.values())
+                    create_kwargs["tool_choice"] = "auto"
+                    resp = cfg["groq_client"].chat.completions.create(**create_kwargs)
+                else:
+                    raise
 
             choice = resp.choices[0]
 
@@ -767,7 +805,9 @@ def get_response(
             else:
                 full_user_message = f"{username}>{user_input}"
             try:
-                no_llm_route = router.route_message(full_user_message, cfg["ROUTER_CFG"])
+                no_llm_route = router.route_message(
+                    full_user_message, cfg["ROUTER_CFG"]
+                )
                 logger.info(f"NO_LLM router decision: {no_llm_route.reason}")
             except router.RouterError:
                 pass
