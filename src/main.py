@@ -1024,7 +1024,12 @@ async def on_guild_remove(guild) -> None:
 
 @client.event
 async def on_message(message: Message) -> None:
-    if message.channel.id not in get_startup()["PervertedOldMan_Channels"]:
+    # Threads have their own ID; their parent channel's ID is in parent_id.
+    # A thread created in a configured channel qualifies via its parent.
+    allowed_channels = get_startup()["PervertedOldMan_Channels"]
+    if message.channel.id not in allowed_channels and (
+        getattr(message.channel, "parent_id", None) not in allowed_channels
+    ):
         return
 
     if message.author == client.user:
