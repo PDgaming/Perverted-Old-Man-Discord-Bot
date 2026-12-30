@@ -14,7 +14,7 @@ Logs go to stdout and `logs/bot.log`.
 
 ## How William listens
 
-`on_message` only cares about configured channels, `PERVERTED_OLD_MAN_CHANNEL_IDS` (legacy `PERVERTED_OLD_MAN_CHANNEL_ID` is also accepted). Everything else is ignored. Messages from the bot itself are ignored.
+`on_message` only cares about configured channels, `PERVERTED_OLD_MAN_CHANNEL_IDS` (legacy `PERVERTED_OLD_MAN_CHANNEL_ID` is also accepted). Everything else is ignored. Messages from the bot itself are ignored. Threads whose parent channel is configured also qualify; the reply for a thread message is sent into the thread. If the bot lacks permission to send in that thread, the message is still processed but the reply send fails with a logged permission error.
 
 Qualifying channel messages are debounced per `(channel, author)` before one LLM turn is sent. Each surviving message resets the timer (default 3 seconds, `message_batch_delay_seconds` in `config/config.json`). When the window expires, survivor texts are joined with a blank line and sent once through the normal `send_message`/`get_response` path. `!ignore`, filler, reply-to-other-user, and missing replied-to-bot message cases are handled per message as before and do not enter the batch. Prohibited-word refusals are still sent immediately for that message. If a batch contains reply context, the first surviving reply context is used.
 

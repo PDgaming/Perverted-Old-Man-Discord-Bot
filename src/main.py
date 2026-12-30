@@ -243,6 +243,19 @@ async def send_chunked_message(channel, response: str) -> None:
         await channel.send(sentence)
 
 
+async def _try_send(channel, text: str) -> None:
+    """Send a fallback message, swallowing send errors.
+
+    Used in error paths so a failed fallback (e.g. the bot lacks the
+    permission for the channel) cannot propagate out of send_message
+    into the fire-and-forget task that calls it.
+    """
+    try:
+        await channel.send(text)
+    except Exception as e:
+        logger.warning(f"Could not send fallback message to {channel}: {e}")
+
+
 async def send_message(
     message: Message,
     user_message: str,
@@ -285,10 +298,10 @@ async def send_message(
 
     except discord.errors.Forbidden as e:
         logger.error(f"Permission error when sending message: {e}")
-        await message.channel.send("I don't have permission to perform this action.")
+        await _try_send(message.channel, "I don't have permission to perform this action.")
     except Exception as e:
         logger.error(f"Error sending message: {e}")
-        await message.channel.send("An error occurred while processing your message.")
+        await _try_send(message.channel, "An error occurred while processing your message.")
 
 
 _MESSAGE_BUFFER: MessageDebounceBuffer | None = None
@@ -301,7 +314,7 @@ async def _flush_message_batch(payload: FlushPayload) -> None:
         replied_to_message_content = payload.reply_context.content
         replied_to_message_author = payload.reply_context.author
     # Fire-and-forget so Discord HTTP runs outside the timer task context.
-    asyncio.ensure_future(send_message(
+    task = asyncio.ensure_future(send_message(
         payload.target_message,
         payload.text,
         replied_to_message_content,
@@ -313,6 +326,17 @@ async def _flush_message_batch(payload: FlushPayload) -> None:
         guild_id=payload.guild_id,
         channel_id=payload.channel_id_str,
     ))
+    # Retrieve the task's outcome (if any) so an unhandled exception is
+    # logged instead of surfacing as "Task exception was never retrieved".
+    task.add_done_callback(_log_task_exception)
+
+
+def _log_task_exception(task: asyncio.Task) -> None:
+    if task.cancelled():
+        return
+    exc = task.exception()
+    if exc is not None:
+        logger.error(f"send_message task failed: {exc}")
 
 
 def get_message_buffer() -> MessageDebounceBuffer:
@@ -972,9 +996,17 @@ async def on_message(message: Message) -> None:
     replied_to_message_author: str | None = None
 
     if message.reference:
+        ref_message_id = getattr(message.reference, "message_id", None)
+        if ref_message_id is None:
+            # Reference without a resolvable message id (e.g. a reply the
+            # library could not resolve). Treat like a missing original.
+            logger.warning(
+                f"[{channel}] {username} replied to a message, but the reference has no message id."
+            )
+            return
         try:
             original_message = await discord_helpers.fetch_message_or_none(
-                message.channel, message.reference.message_id
+                message.channel, ref_message_id
             )
             if original_message is None:
                 logger.warning(

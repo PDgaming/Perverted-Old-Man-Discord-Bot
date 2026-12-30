@@ -254,3 +254,33 @@ def test_message_batch_delay_default_and_fallback(monkeypatch):
 
     monkeypatch.setattr("builtins.open", fake_open)
     assert main._load_message_batch_delay_seconds() == 3.0
+
+
+class FakeThreadChannel(FakeChannel):
+    def __init__(self, channel_id: int, parent_id: int, name: str = "thread"):
+        super().__init__(channel_id, name)
+        self.parent_id = parent_id
+
+
+def test_thread_under_allowed_parent_channel_is_processed(bot_env):
+    async def run():
+        author = FakeAuthor(10, "alice")
+        channel = FakeThreadChannel(555, 100)
+        await main.on_message(FakeMessage("hello", author, channel))
+        await asyncio.sleep(0.06)
+        assert len(bot_env["sent"]) == 1
+        assert bot_env["sent"][0]["user_message"] == "hello"
+
+    asyncio.run(run())
+
+
+def test_reference_without_message_id_is_dropped(bot_env):
+    async def run():
+        author = FakeAuthor(10, "alice")
+        channel = FakeChannel(100)
+        msg = FakeMessage("reply", author, channel, reference=FakeRef(None))
+        await main.on_message(msg)
+        await asyncio.sleep(0.05)
+        assert bot_env["sent"] == []
+
+    asyncio.run(run())
