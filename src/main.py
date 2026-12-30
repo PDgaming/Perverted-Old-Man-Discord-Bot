@@ -19,7 +19,6 @@ import sys
 import argparse
 import message_filters
 import discord_helpers
-import random_thoughts
 import json
 import subprocess
 import asyncio
@@ -110,18 +109,6 @@ def _get_channel_ids(*names: str) -> frozenset[int]:
     return frozenset(ids)
 
 
-def _get_channel_ids_optional(*names: str) -> frozenset[int]:
-    """Like _get_channel_ids, but returns an empty frozenset when none of
-    the vars is set. Used for strictly opt-in features; the bot still
-    boots when the var is missing and the feature simply stays off.
-    A set variable holding malformed values still exits hard.
-    """
-    if not any(os.getenv(name) for name in names):
-        return frozenset()
-    return _get_channel_ids(*names)
-
-
-
 # Lazily loaded startup settings. Importing this module must not take the
 # singleton lock, read config files, or exit; the first access to any key
 # below performs the load instead.
@@ -131,10 +118,6 @@ _STARTUP_KEYS = frozenset(
     {
         "TOKEN",
         "PervertedOldMan_Channels",
-        "RandomThoughts_Channels",
-        "RandomThoughts_Enabled",
-        "RandomThoughts_Min_Minutes",
-        "RandomThoughts_Max_Minutes",
         "MinecraftServer_Channel",
         "MC_SCRIPT_PATH",
         "MC_WORKING_DIR",
@@ -153,25 +136,6 @@ _STARTUP_KEYS = frozenset(
 def _load_minecraft_config() -> dict:
     with open(CONFIG_FILE_PATH, "r") as f:
         return json.load(f)["minecraft"]
-
-
-def _load_random_thoughts_config() -> dict:
-    with open(CONFIG_FILE_PATH, "r") as f:
-        return json.load(f).get("random_thoughts", {})
-
-
-def _load_random_thoughts_intervals(rt: dict) -> tuple[float, float]:
-    """Interval bounds in minutes.
-
-    Second-based keys win when either is present (handy for test runs);
-    otherwise the minute-based keys apply.
-    """
-    if "min_seconds" in rt or "max_seconds" in rt:
-        return (
-            float(rt.get("min_seconds", 0)) / 60.0,
-            float(rt.get("max_seconds", 0)) / 60.0,
-        )
-    return float(rt.get("min_minutes", 180)), float(rt.get("max_minutes", 360))
 
 
 def _load_message_batch_delay_seconds() -> float:
@@ -201,19 +165,11 @@ def _load_startup() -> dict:
         logger.error("Discord token not found in environment variables")
         sys.exit(1)
     mc = _load_minecraft_config()
-    rt = _load_random_thoughts_config()
-    rt_min, rt_max = _load_random_thoughts_intervals(rt)
     return {
         "TOKEN": token,
         "PervertedOldMan_Channels": _get_channel_ids(
             "PERVERTED_OLD_MAN_CHANNEL_IDS", "PERVERTED_OLD_MAN_CHANNEL_ID"
         ),
-        "RandomThoughts_Channels": _get_channel_ids_optional(
-            "RANDOM_THOUGHT_CHANNEL_IDS"
-        ),
-        "RandomThoughts_Enabled": bool(rt.get("enabled", True)),
-        "RandomThoughts_Min_Minutes": rt_min,
-        "RandomThoughts_Max_Minutes": rt_max,
         "MinecraftServer_Channel": _get_channel_id("MINECRAFT_SERVER_CHANNEL_ID"),
         "MC_SCRIPT_PATH": mc["script_path"],
         "MC_WORKING_DIR": mc["working_dir"],
@@ -246,10 +202,6 @@ def __getattr__(name: str):
 # for checkers without binding values, so first access still loads.
 TOKEN: str
 PervertedOldMan_Channels: frozenset[int]
-RandomThoughts_Channels: frozenset[int]
-RandomThoughts_Enabled: bool
-RandomThoughts_Min_Minutes: float
-RandomThoughts_Max_Minutes: float
 MinecraftServer_Channel: int
 MC_SCRIPT_PATH: str
 MC_WORKING_DIR: str
@@ -955,14 +907,8 @@ async def start(interaction: discord.Interaction):
         )
 
 
-# Per-process handle for the random-thoughts background loop so reconnects
-# that re-fire on_ready can never stack a second copy.
-_RANDOM_THOUGHTS_TASK: asyncio.Task | None = None
-
-
 @client.event
 async def on_ready() -> None:
-    global _RANDOM_THOUGHTS_TASK
     logger.info(f"Bot {client.user} is now running!")
 
     # Sync slash commands
@@ -985,23 +931,6 @@ async def on_ready() -> None:
                 logger.info(f"Legacy JSON migration result: {result}")
     except Exception as e:
         logger.error(f"Guild registration failed: {e}")
-
-    # Random-thoughts scheduler: start exactly once per process (a live task
-    # from a previous on_ready, e.g. after a reconnect, is left running).
-    if _RANDOM_THOUGHTS_TASK is None or _RANDOM_THOUGHTS_TASK.done():
-        cfg = get_startup()
-        if cfg["RandomThoughts_Enabled"] and cfg["RandomThoughts_Channels"]:
-            _RANDOM_THOUGHTS_TASK = asyncio.create_task(
-                random_thoughts.run_forever(
-                    client,
-                    cfg["RandomThoughts_Channels"],
-                    min_minutes=cfg["RandomThoughts_Min_Minutes"],
-                    max_minutes=cfg["RandomThoughts_Max_Minutes"],
-                )
-            )
-            logger.info("Random thoughts scheduler started")
-        else:
-            logger.info("Random thoughts scheduler disabled or has no channels")
 
 
 @client.event

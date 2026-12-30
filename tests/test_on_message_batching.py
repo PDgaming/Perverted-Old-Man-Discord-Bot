@@ -249,7 +249,7 @@ def test_message_batch_delay_default_and_fallback(monkeypatch):
         if str(path).endswith("config.json"):
             import io
 
-            return io.StringIO(json.dumps({"minecraft": {}, "random_thoughts": {}}))
+            return io.StringIO(json.dumps({"minecraft": {}}))
         return original_open(path, *a, **k)
 
     monkeypatch.setattr("builtins.open", fake_open)
